@@ -2,9 +2,12 @@
 """A stand-in for kubectl: canned pods, and every write fails the way RBAC fails it."""
 
 import json
+import os
+import socketserver
 import sys
 import time
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler
 
 DAY = 86400
 HANG = 600
@@ -56,8 +59,46 @@ SECRET = {"metadata": {"name": "token", "creationTimestamp": ago(DAY)}, "type": 
           "data": {"key": "c2VjcmV0"}}
 
 
+LISTS = {"namespaces": [{"metadata": {"name": "default"}}, {"metadata": {"name": "other"}}],
+         "pods": PODS, "configmaps": [CONFIGMAP], "secrets": [SECRET]}
+
+
+class Api(BaseHTTPRequestHandler):
+    """The few API lists podbeat reads through `kubectl proxy`."""
+
+    def log_message(self, *_args):
+        pass
+
+    def address_string(self):
+        return "unix"
+
+    def do_GET(self):
+        kind = self.path.split("?")[0].rsplit("/", 1)[-1]
+        if os.path.exists(os.environ.get("FAKE_EXPIRED", "")):
+            return self.send(500, b"getting credentials: exec: executable aws failed with exit code 255")
+        if kind == "events":
+            return self.send(403, json.dumps({"kind": "Status", "message": "events is forbidden"}).encode())
+        if "metrics.k8s.io" in self.path:
+            return self.send(200, json.dumps({"items": NODE_METRICS if kind == "nodes" else []}).encode())
+        self.send(200, json.dumps({"items": LISTS.get(kind, [])}).encode())
+
+    def send(self, status, body):
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def serve(path):
+    server = socketserver.ThreadingUnixStreamServer(path, Api)
+    print(f"Starting to serve on {path}", flush=True)
+    server.serve_forever()
+
+
+NODE_METRICS = [{"metadata": {"name": "node-1.example"}, "usage": {"cpu": "100m", "memory": "1Gi"}}]
+
+
 def main(args):
-    line = " ".join(args)
     if "current-context" in args:
         print("qa")
     elif "config" in args:
@@ -78,16 +119,14 @@ def main(args):
         fail("ls: /nope: No such file or directory")
     elif {"delete", "rollout", "scale"} & set(args):
         fail('Error from server (Forbidden): pods is forbidden: User "dev" cannot do that')
-    elif "namespaces" in args:
-        reply({"items": [{"metadata": {"name": "default"}}, {"metadata": {"name": "other"}}]})
-    elif "get pods" in line:
-        reply({"items": PODS})
+    elif "proxy" in args:
+        serve(next(a.split("=", 1)[1] for a in args if a.startswith("--unix-socket=")))
     elif "configmaps" in args:
-        reply(CONFIGMAP if "settings" in args else {"items": [CONFIGMAP]})
+        reply(CONFIGMAP)
     elif "secrets" in args:
-        reply(SECRET if "token" in args else {"items": [SECRET]})
+        reply(SECRET)
     else:
-        reply({"items": []})
+        fail(f"fake kubectl does not know: {' '.join(args)}")
 
 
 main(sys.argv[1:])

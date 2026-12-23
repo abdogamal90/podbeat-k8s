@@ -568,6 +568,11 @@ pre.code {
   color: var(--ink);
 }
 
+/* the log scrolls inside its own box, so following can stick to the end */
+.drawer-body:has(> pre.log) { display: flex; flex-direction: column; overflow: hidden; }
+.drawer-body > pre.log { flex: 1 1 auto; min-height: 0; overflow: auto; }
+pre.log div { min-height: 1.45em; }
+
 /* configmap/secret values: the same class names the editor input, so scope */
 details.cm-key {
   margin: 0 0 10px;

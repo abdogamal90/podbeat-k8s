@@ -2,7 +2,7 @@
 
 A tiny Kubernetes dashboard for the daily loop: **pods, nodes, restarts, logs, configmaps — without the bloat.**
 
-No Electron, no account, no telemetry, no dependencies. One Python file (stdlib only) that shells out to your existing `kubectl`, a single-page UI with no build step, and a native GTK window on Linux.
+No Electron, no account, no telemetry, no dependencies. One Python file (stdlib only) that drives your existing `kubectl`, a single-page UI with no build step, and a native GTK window on Linux.
 
 > Not affiliated with Elastic Beats or the Podbeat podcast app.
 
@@ -63,6 +63,10 @@ Open a configmap → **data** tab → **edit**. Textarea per key, add/remove key
 
 podbeat records every container restart it sees into `~/.podbeat/restarts.jsonl` (a background watcher polls `PODBEAT_WATCH_NAMESPACES`, default `default`). This is podbeat's own record: k8s events expire after ~1h and many users can't list them at all, so the tool keeps the timeline itself. On first sight of a container that already restarted, it seeds one event from the pod's own `lastState`.
 
+## Staying light
+
+Lists are polled through one long-lived `kubectl proxy` per open context, so a refresh is a local request instead of a new `kubectl` process and a new `aws eks get-token`. It listens on a private unix socket, not a port, refuses anything but reads, stops after two idle minutes, and dies with podbeat. Writes, logs, yaml and describe are still plain `kubectl` calls. Filtering and sorting never touch the cluster.
+
 ## Security model
 
 - **Read-only by default.** Delete/restart/scale/configmap-edit/exec/port-forward are locked until `PODBEAT_ALLOW_WRITES=1`. Destructive actions confirm in-page; exec also confirms when the prod marker matches.
@@ -77,7 +81,7 @@ podbeat records every container restart it sees into `~/.podbeat/restarts.jsonl`
 |---|---|---|
 | `PODBEAT_PORT` | `8484` | http port |
 | `PODBEAT_KUBECTL` | `kubectl` | kubectl binary (point at a stub for testing) |
-| `PODBEAT_TIMEOUT` | `25` | seconds per kubectl call |
+| `PODBEAT_TIMEOUT` | `25` | seconds per kubectl or cluster call |
 | `PODBEAT_ALLOW_WRITES` | `0` | unlock delete/restart/scale/configmap-edit/exec/port-forward |
 | `PODBEAT_WATCH_NAMESPACES` | `default` | namespaces for the restart watcher |
 | `PODBEAT_PROD_PATTERN` | `prod` | context names matching this get the PRODUCTION marker |

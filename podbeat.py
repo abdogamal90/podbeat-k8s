@@ -21,14 +21,18 @@ Env knobs:
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import os
 import re
 import secrets
 import select
+import shutil
 import signal
+import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import webbrowser
@@ -64,6 +68,9 @@ WATCH_INTERVAL = 15          # seconds between background restart checks
 EXEC_TIMEOUT = 40            # seconds for a one-off exec
 FORWARD_START_TIMEOUT = 15   # seconds for kubectl to report the port is open
 LOG_CHUNK_BYTES = 64 * 1024
+PROXY_START_TIMEOUT = 10     # seconds for kubectl proxy to open its socket
+PROXY_IDLE_SECONDS = 120     # stop the proxy of a context nobody looks at any more
+METRICS_TIMEOUT = 10         # metrics are optional, so do not wait long for them
 
 # --- request gate ---------------------------------------------------------
 # The server listens on 127.0.0.1 only, but that alone does not stop other
@@ -80,23 +87,24 @@ ALLOWED_HOSTS = {
 TOKEN = secrets.token_urlsafe(32)
 CSP = "default-src 'self'; img-src 'self' data:; frame-ancestors 'self'"
 
-# resource plural -> kubectl resource arg. Anything not listed is refused.
+# resource plural -> the API it is listed from. Anything not listed is refused.
 KINDS = {
-    "pods": "pods",
-    "nodes": "nodes",
-    "deployments": "deployments",
-    "statefulsets": "statefulsets",
-    "daemonsets": "daemonsets",
-    "jobs": "jobs",
-    "cronjobs": "cronjobs",
-    "services": "services",
-    "ingresses": "ingresses",
-    "configmaps": "configmaps",
-    "secrets": "secrets",
-    "events": "events",
-    "persistentvolumeclaims": "persistentvolumeclaims",
-    "horizontalpodautoscalers": "horizontalpodautoscalers",
+    "pods": "/api/v1",
+    "nodes": "/api/v1",
+    "deployments": "/apis/apps/v1",
+    "statefulsets": "/apis/apps/v1",
+    "daemonsets": "/apis/apps/v1",
+    "jobs": "/apis/batch/v1",
+    "cronjobs": "/apis/batch/v1",
+    "services": "/api/v1",
+    "ingresses": "/apis/networking.k8s.io/v1",
+    "configmaps": "/api/v1",
+    "secrets": "/api/v1",
+    "events": "/api/v1",
+    "persistentvolumeclaims": "/api/v1",
+    "horizontalpodautoscalers": "/apis/autoscaling/v1",
 }
+METRICS_API = "/apis/metrics.k8s.io/v1beta1"
 
 # namespaced or cluster-scoped
 CLUSTER_SCOPED = {"nodes"}
@@ -243,8 +251,8 @@ def friendly_error(stderr: str) -> str:
     low = text.lower()
     if ("expired" in low and "x509" not in low) or ("sso" in low and "token" in low):
         return "cloud session expired. Re-authenticate (e.g. aws sso login) and retry."
-    if "get-token" in low or "exec plugin" in low:
-        return "kubectl auth plugin failed (aws eks get-token). Re-run aws sso login."
+    if "getting credentials" in low or "get-token" in low or "exec plugin" in low:
+        return "cloud session expired or the kubectl auth plugin failed. Re-authenticate (e.g. aws sso login) and retry."
     if "connection refused" in low or "dial tcp" in low or "no such host" in low:
         match = re.search(r'https?://[^\s"\\]+', text)
         return f"Cluster unreachable ({match.group(0) if match else 'no route'}). Check VPN / that the cluster is up."
@@ -307,14 +315,17 @@ class Children:
     def __init__(self):
         self._lock = threading.Lock()
         self._procs: set[subprocess.Popen] = set()
+        self._closed = False
 
     def spawn(self, cmd: list[str]) -> subprocess.Popen:
-        try:
-            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, bufsize=0)
-        except FileNotFoundError:
-            raise KubeError(f"kubectl binary not found ({KUBECTL})", 500)
-        with self._lock:
+        with self._lock:  # held while starting, so stop_all() cannot miss a new process
+            if self._closed:
+                raise KubeError("podbeat is shutting down", 503)
+            try:
+                proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, bufsize=0)
+            except FileNotFoundError:
+                raise KubeError(f"kubectl binary not found ({KUBECTL})", 500)
             self._procs.add(proc)
         return proc
 
@@ -358,12 +369,111 @@ class Children:
 
     def stop_all(self) -> None:
         with self._lock:
+            self._closed = True
             procs = list(self._procs)
         for proc in procs:
             self.stop(proc)
 
 
 CHILDREN = Children()
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    """http.client over a unix socket; kubectl proxy only accepts Host: localhost."""
+
+    def __init__(self, socket_path: str, timeout: float):
+        super().__init__("localhost", timeout=timeout)
+        self._socket_path = socket_path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self._socket_path)
+
+
+class KubeProxies:
+    """
+    One `kubectl proxy` per context, for everything podbeat polls.
+
+    A kubectl call per poll means a new process, a TLS handshake and an auth
+    plugin run (aws eks get-token) every few seconds. The proxy does that once
+    and keeps the connection and the token. It listens on a unix socket in a
+    private directory and refuses writes; those still go through kubectl.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._dir = ""
+        self._items: dict[str, dict] = {}  # ctx -> {proc, path, used}
+        self._next = 1
+
+    def _socket_for(self, ctx: str) -> str:
+        with self._lock:
+            item = self._items.get(ctx)
+            if item is None or item["proc"].poll() is not None:
+                # not under PODBEAT_HOME: a unix socket path is limited to ~100 characters
+                self._dir = self._dir or tempfile.mkdtemp(prefix="podbeat-")
+                path = f"{self._dir}/{self._next}.sock"
+                self._next += 1
+                proc = CHILDREN.spawn_until(
+                    [KUBECTL, "--context", ctx, "proxy", f"--unix-socket={path}",
+                     "--reject-methods=^(POST|PUT|PATCH|DELETE)$"],
+                    "Starting to serve", PROXY_START_TIMEOUT)
+                item = self._items[ctx] = {"proc": proc, "path": path, "used": 0.0}
+            item["used"] = time.time()
+            return item["path"]
+
+    def get(self, ctx: str, path: str, timeout: float | None = None) -> dict:
+        """GET an API path as JSON, with the same error wording as a kubectl call."""
+        timeout = timeout or TIMEOUT
+        conn = UnixHTTPConnection(self._socket_for(ctx), timeout)
+        try:
+            conn.request("GET", path)
+            res = conn.getresponse()
+            body = res.read()
+        except TimeoutError:
+            raise KubeError(f"cluster timed out after {timeout}s: {path}", 504)
+        except (OSError, http.client.HTTPException) as exc:
+            self.stop(ctx)
+            raise KubeError(f"kubectl proxy failed: {exc}", 502)
+        finally:
+            conn.close()
+        try:
+            payload = json.loads(body)
+        except ValueError:
+            payload = {}
+        if res.status == 200 and payload:
+            return payload
+        if res.status == 403:
+            raise KubeError(f"RBAC says no: {payload.get('message') or path}", 502)
+        if res.status == 401:
+            self.stop(ctx)  # start over with fresh credentials
+            raise KubeError("cloud session expired. Re-authenticate (e.g. aws sso login) and retry.", 502)
+        raise KubeError(friendly_error(payload.get("message") or body.decode("utf-8", "replace")), 502)
+
+    def stop(self, ctx: str) -> None:
+        with self._lock:
+            item = self._items.pop(ctx, None)
+        if item:
+            CHILDREN.stop(item["proc"])
+
+    def stop_idle(self) -> None:
+        cutoff = time.time() - PROXY_IDLE_SECONDS
+        with self._lock:
+            idle = [ctx for ctx, item in self._items.items() if item["used"] < cutoff]
+        for ctx in idle:
+            self.stop(ctx)
+
+    def remove_sockets(self) -> None:
+        if self._dir:
+            shutil.rmtree(self._dir, ignore_errors=True)
+
+
+PROXIES = KubeProxies()
+
+
+def list_objects(kind: str, ctx: str, ns: str) -> list[dict]:
+    return PROXIES.get(ctx, f"{KINDS[kind]}/namespaces/{ns}/{kind}").get("items") or []
 
 
 # tiny TTL cache: kubectl is ~1s, this keeps tab switching snappy
@@ -636,9 +746,8 @@ def uptime_seconds(containers: list[dict]) -> int:
 
 
 def pod_rows(ctx: str, ns: str) -> list[dict]:
-    raw = kubectl_json(["get", "pods"], ctx=ctx, ns=ns)
     rows = []
-    for pod in raw.get("items", []):
+    for pod in list_objects("pods", ctx, ns):
         meta = pod["metadata"]
         status = pod["status"]
         spec = pod["spec"]
@@ -679,10 +788,8 @@ def pod_rows(ctx: str, ns: str) -> list[dict]:
 
 def pod_metrics(ctx: str, ns: str) -> dict:
     try:
-        raw = kubectl(["get", "--raw", f"/apis/metrics.k8s.io/v1beta1/namespaces/{ns}/pods"],
-                      ctx=ctx, timeout=10)
-        data = json.loads(raw)
-    except (KubeError, json.JSONDecodeError):
+        data = PROXIES.get(ctx, f"{METRICS_API}/namespaces/{ns}/pods", timeout=METRICS_TIMEOUT)
+    except KubeError:
         return {}
     out = {}
     for item in data.get("items", []):
@@ -705,9 +812,8 @@ def node_rows(ctx: str, pods: list[dict]) -> tuple[list[dict], str]:
     note = ""
     metrics = {}
     try:
-        raw = kubectl(["get", "--raw", "/apis/metrics.k8s.io/v1beta1/nodes"], ctx=ctx, timeout=10)
-        metrics = json.loads(raw)
-    except (KubeError, json.JSONDecodeError) as exc:
+        metrics = PROXIES.get(ctx, f"{METRICS_API}/nodes", timeout=METRICS_TIMEOUT)
+    except KubeError as exc:
         note = f"node metrics unavailable: {exc}"
 
     counts: dict[str, int] = {}
@@ -754,9 +860,8 @@ def node_rows(ctx: str, pods: list[dict]) -> tuple[list[dict], str]:
 
 
 def generic_rows(kind: str, ctx: str, ns: str) -> list[dict]:
-    raw = kubectl_json(["get", KINDS[kind]], ctx=ctx, ns=ns)
     rows = []
-    for obj in raw.get("items", []):
+    for obj in list_objects(kind, ctx, ns):
         meta = obj["metadata"]
         row = {
             "ns": meta.get("namespace") or ns,
@@ -964,6 +1069,7 @@ def background_watcher():
             if error != last_error.get(ns, ""):
                 log(f"watcher {ns}: {error or 'recovered'}")
                 last_error[ns] = error
+        PROXIES.stop_idle()
         time.sleep(WATCH_INTERVAL)
 
 
@@ -1068,8 +1174,7 @@ class Handler(BaseHTTPRequestHandler):
                 q = self.query()
                 ctx = valid_context(q.get("ctx") or current_context())
                 ns = valid_namespace(q.get("ns") or "default")
-                pods = self.pods({"ctx": ctx, "ns": ns}).get("pods", [])
-                rows, note = node_rows(ctx, pods)
+                rows, note = node_rows(ctx, pod_rows(ctx, ns))
                 return self._json({"nodes": rows, "note": note, "ts": int(time.time())})
             if path == "/api/resources":
                 q = self.query()
@@ -1192,7 +1297,7 @@ class Handler(BaseHTTPRequestHandler):
         cached = CACHE.get(f"ns:{ctx}", 30)
         if cached is not None:
             return cached
-        raw = kubectl_json(["get", "namespaces"], ctx=ctx)
+        raw = PROXIES.get(ctx, "/api/v1/namespaces")
         names = sorted(i["metadata"]["name"] for i in raw.get("items", [])
                        if (i.get("status") or {}).get("phase") != "Terminating")
         payload = {"namespaces": names}
@@ -1236,12 +1341,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def object_detail(self, q: dict):
         ctx, kind, name, ns = self._resolve(q)
-        raw = kubectl_json(["get", KINDS[kind], name], ctx=ctx, ns=ns)
+        raw = kubectl_json(["get", kind, name], ctx=ctx, ns=ns)
         return {"kind": kind, "object": raw}
 
     def secret(self, q: dict):
         ctx, kind, name, ns = self._resolve({**q, "kind": "secrets"})
-        raw = kubectl_json(["get", KINDS[kind], name], ctx=ctx, ns=ns)
+        raw = kubectl_json(["get", kind, name], ctx=ctx, ns=ns)
         decoded = {}
         for key, value in (raw.get("data") or {}).items():
             try:
@@ -1252,11 +1357,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def raw_object(self, q: dict, *args):
         ctx, kind, name, ns = self._resolve(q)
-        return kubectl(["get", KINDS[kind], name, *args], ctx=ctx, ns=ns)
+        return kubectl(["get", kind, name, *args], ctx=ctx, ns=ns)
 
     def describe(self, q: dict):
         ctx, kind, name, ns = self._resolve(q)
-        return kubectl(["describe", KINDS[kind], name], ctx=ctx, ns=ns)
+        return kubectl(["describe", kind, name], ctx=ctx, ns=ns)
 
     def stream_logs(self, q: dict):
         ctx = valid_context(q.get("ctx") or current_context())
@@ -1429,6 +1534,10 @@ def migrate_state() -> None:
 
 
 def interrupt(*_args) -> None:
+    # the window's SIGTERM and the kernel's parent-died SIGTERM can both arrive; a
+    # second one must not break off the cleanup the first one started
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
     raise KeyboardInterrupt
 
 
@@ -1468,6 +1577,7 @@ def main():
         log("bye")
     finally:
         CHILDREN.stop_all()
+        PROXIES.remove_sockets()
 
 
 if __name__ == "__main__":

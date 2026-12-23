@@ -17,6 +17,7 @@ const state = {
   summary: { total: 0, ready: 0, problems: 0, restarts: 0, nodes: 0 },
   nodes: [],
   nodeNote: '',
+  loaded: { view: '', rows: [] },  // last rows fetched for a generic tab or restarts
   watch: [],
   rows: [],          // rows of the active tab
   selIdx: -1,
@@ -401,7 +402,7 @@ function bindTable() {
       if (!key) return;
       const s = currentSort(state.tab);
       if (s.key === key) s.dir = -s.dir; else { s.key = key; s.dir = 1; }
-      render();
+      draw();
     };
   });
   view.querySelectorAll('tbody tr[data-idx]').forEach(tr => {
@@ -538,7 +539,7 @@ function renderPods() {
 
   bindTable();
   $$('#view .chip').forEach(chip => {
-    chip.onclick = () => { state.filter = chip.dataset.filter; clearSelection(); render(); };
+    chip.onclick = () => { state.filter = chip.dataset.filter; clearSelection(); draw(); };
   });
 }
 
@@ -572,12 +573,9 @@ function restartsQuery(ns) {
   return `/api/restarts?after=0&limit=500&ctx=${encodeURIComponent(state.ctx)}&ns=${encodeURIComponent(ns)}`;
 }
 
-async function renderRestarts() {
-  const view = viewKey();
-  const data = await api(restartsQuery(state.ns));
-  if (view !== viewKey()) return;
+function renderRestarts(all) {
   const s = currentSort('restarts');
-  const events = sortRows(data.events, s.key, s.dir);
+  const events = sortRows(all.filter(e => searchMatch(e, ['pod', 'container', 'reason'])), s.key, s.dir);
   setRows(events);
   const cols = [
     { key: 'ts', label: 'when', cls: 'mono', render: e => {
@@ -658,13 +656,10 @@ const GENERIC = {
   },
 };
 
-async function renderGeneric(kind) {
+function renderGeneric(kind, all) {
   const conf = GENERIC[kind];
   if (!conf) throw new Error(`this tab has no columns for kind ${kind}`);
-  const view = viewKey();
-  const data = await api(`/api/resources?kind=${kind}&ctx=${encodeURIComponent(state.ctx)}&ns=${encodeURIComponent(state.ns)}`);
-  if (view !== viewKey()) return;
-  let rows = data.rows.filter(r => searchMatch(r, conf.fields));
+  let rows = all.filter(r => searchMatch(r, conf.fields));
   const s = currentSort(kind);
   rows = sortRows(rows, s.key, s.dir);
   setRows(rows);
@@ -682,20 +677,22 @@ function viewKey() {
   return `${state.ctx}|${state.ns}|${state.tab}`;
 }
 
+// Fetch what the active tab shows, then draw it. Typing in the filter, sorting and
+// chips only draw(): they must never cost a cluster call.
 async function render() {
   const view = viewKey();
   banner('');
   try {
-    if (state.tab === 'pods') { renderPods(); }
-    else if (state.tab === 'nodes') {
-      if (!state.nodes.length) $('#view').innerHTML = skeletonTable(9);
+    if (state.tab === 'nodes') {
       const data = await api(`/api/nodes?ctx=${encodeURIComponent(state.ctx)}&ns=${encodeURIComponent(state.ns)}`);
       if (view !== viewKey()) return;
       state.nodes = data.nodes; state.nodeNote = data.note;
-      renderNodes();
+    } else if (state.tab !== 'pods') {
+      const rows = await fetchRows();
+      if (view !== viewKey()) return;
+      state.loaded = { view, rows };
     }
-    else if (state.tab === 'restarts') { await renderRestarts(); }
-    else { await renderGeneric(state.tab); }
+    draw();
   } catch (err) {
     if (view !== viewKey()) return;
     banner(err.message);
@@ -705,6 +702,20 @@ async function render() {
       $('#view').innerHTML = `<div class="empty">${esc(err.message)}</div>`;
     }
   }
+}
+
+async function fetchRows() {
+  if (state.tab === 'restarts') return (await api(restartsQuery(state.ns))).events;
+  const query = `kind=${state.tab}&ctx=${encodeURIComponent(state.ctx)}&ns=${encodeURIComponent(state.ns)}`;
+  return (await api('/api/resources?' + query)).rows;
+}
+
+function draw() {
+  if (state.tab === 'pods') return renderPods();
+  if (state.tab === 'nodes') return renderNodes();
+  if (state.loaded.view !== viewKey()) return;  // still loading: the skeleton stays
+  if (state.tab === 'restarts') return renderRestarts(state.loaded.rows);
+  renderGeneric(state.tab, state.loaded.rows);
 }
 
 async function refresh() {
@@ -1167,6 +1178,48 @@ async function mountPodRestarts(sel) {
 
 /* ---------- drawer: logs ---------- */
 
+const LOG_MAX_LINES = 10000;   // nobody scrolls back further, and the DOM stays small
+const LOG_FLUSH_MS = 100;      // draw a chatty pod ten times a second, not once per line
+
+// Appends lines to a <pre> in batches and drops the oldest ones past the limit.
+class LogView {
+  constructor(out) {
+    this.out = out;
+    this.partial = '';   // text after the last newline, until the rest arrives
+    this.pending = [];
+    this.timer = null;
+  }
+
+  write(text) {
+    const lines = (this.partial + text).split('\n');
+    this.partial = lines.pop();
+    this.pending.push(...lines);
+    if (!this.timer) this.timer = setTimeout(() => this.flush(), LOG_FLUSH_MS);
+  }
+
+  end() {
+    if (this.partial) this.pending.push(this.partial);
+    this.partial = '';
+    this.flush();
+  }
+
+  flush() {
+    clearTimeout(this.timer);
+    this.timer = null;
+    const { out } = this;
+    const stick = out.scrollTop + out.clientHeight >= out.scrollHeight - 40 && !selectingText();
+    const batch = document.createDocumentFragment();
+    for (const line of this.pending.splice(0).slice(-LOG_MAX_LINES)) {
+      const el = document.createElement('div');
+      el.textContent = line;
+      batch.append(el);
+    }
+    out.append(batch);
+    while (out.childElementCount > LOG_MAX_LINES) out.firstElementChild.remove();
+    if (stick) out.scrollTop = out.scrollHeight;
+  }
+}
+
 function mountLogs(sel) {
   const body = $('#d-body');
   const row = sel.row || {};
@@ -1195,6 +1248,7 @@ function mountLogs(sel) {
     const out = $('#log-out');
     const status = $('#log-status');
     out.textContent = '';
+    const log = new LogView(out);
     status.textContent = 'connecting…';
     const follow = $('#log-follow').checked && !$('#log-prev').checked;  // a dead container has no new lines
     const params = new URLSearchParams({
@@ -1213,17 +1267,12 @@ function mountLogs(sel) {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
-        const stick = out.scrollTop + out.clientHeight >= out.scrollHeight - 40;
-        out.textContent += dec.decode(value, { stream: true });
-        // keep the DOM sane on chatty pods; nobody scrolls back 400k chars
-        if (out.textContent.length > 400000) {
-          out.textContent = '… trimmed …\n' + out.textContent.slice(-300000);
-        }
-        if (stick) out.scrollTop = out.scrollHeight;
+        log.write(dec.decode(value, { stream: true }));
       }
+      log.end();
       status.textContent = follow ? 'stream ended' : 'loaded';
     }).catch(err => {
-      if (err.name !== 'AbortError') { out.textContent += '\n' + err.message; status.textContent = 'error'; }
+      if (err.name !== 'AbortError') { log.write('\n' + err.message); log.end(); status.textContent = 'error'; }
     });
   };
   $('#log-reload').onclick = start;
@@ -1363,7 +1412,7 @@ $('#d-expand').onclick = () => setDrawerCollapsed(false);
 
 /* ---------- header wiring ---------- */
 
-$('#search').oninput = (e) => { state.q = e.target.value.trim(); clearSelection(); render(); };
+$('#search').oninput = (e) => { state.q = e.target.value.trim(); clearSelection(); draw(); };
 $('#refresh').onclick = () => { state.detail = {}; refresh(); };
 $('#tabs').addEventListener('click', (e) => {
   const b = e.target.closest('button[data-tab]');
@@ -1398,7 +1447,7 @@ document.addEventListener('keydown', (e) => {
   const typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName);
   if (e.key === 'Escape') {
     if (state.selected) dismissDrawer();
-    else if (state.q) { $('#search').value = ''; state.q = ''; render(); }
+    else if (state.q) { $('#search').value = ''; state.q = ''; draw(); }
     if (typing) document.activeElement.blur();
     return;
   }
