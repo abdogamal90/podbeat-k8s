@@ -616,8 +616,9 @@ details.cm-key pre { padding: 9px; background: var(--bg-control); }
 
 .cm-row-head .cm-key:focus { outline: 1px solid var(--pulse); border-radius: 4px; }
 
-.cm-val {
+textarea.cm-val {
   display: block;
+  height: auto;
   width: 100%;
   border: none;
   background: var(--bg-control);
@@ -632,7 +633,8 @@ details.cm-key pre { padding: 9px; background: var(--bg-control); }
 
 .cm-val:focus { box-shadow: inset 0 0 0 1px var(--pulse); }
 
-/* blurred secret values until revealed */
+/* blurred secret values until revealed. No inline styles anywhere: the CSP blocks them */
+.sec-value.blurred { filter: blur(4px); user-select: none; }
 .sec-value {
   font-family: var(--mono);
   font-size: 11.5px;
@@ -733,3 +735,18 @@ footer kbd {
   padding: 0 4px;
   color: var(--ink-dim);
 }
+
+/* ---------- drawer sections and notes ---------- */
+
+h4.section {
+  margin: 16px 0 6px;
+  font-size: 11px;
+  color: var(--ink-dim);
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+}
+.toolbar.below { margin-top: 10px; }
+.note { margin: 10px 0; line-height: 1.6; }
+#exec-out { margin-top: 8px; }
+.blocked-title { font-size: 14px; color: var(--ink); margin-bottom: 8px; }
+.blocked-reason { font-size: 11px; margin-bottom: 12px; }

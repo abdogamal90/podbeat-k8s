@@ -25,12 +25,14 @@ import json
 import os
 import re
 import secrets
+import select
+import signal
 import subprocess
 import sys
 import threading
 import time
 import webbrowser
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -58,6 +60,10 @@ WATCH_NAMESPACES = [
 HOME_DIR = Path(os.environ.get("PODBEAT_HOME", Path.home() / ".podbeat"))
 HISTORY_FILE = HOME_DIR / "restarts.jsonl"
 HISTORY_MAX = 2000
+WATCH_INTERVAL = 15          # seconds between background restart checks
+EXEC_TIMEOUT = 40            # seconds for a one-off exec
+FORWARD_START_TIMEOUT = 15   # seconds for kubectl to report the port is open
+LOG_CHUNK_BYTES = 64 * 1024
 
 # --- request gate ---------------------------------------------------------
 # The server listens on 127.0.0.1 only, but that alone does not stop other
@@ -235,7 +241,7 @@ MAX_BODY_BYTES = 2 * 1024 * 1024  # a configmap editor payload never needs more
 def friendly_error(stderr: str) -> str:
     text = (stderr or "").strip()
     low = text.lower()
-    if "expired" in low or ("sso" in low and "token" in low):
+    if ("expired" in low and "x509" not in low) or ("sso" in low and "token" in low):
         return "cloud session expired. Re-authenticate (e.g. aws sso login) and retry."
     if "get-token" in low or "exec plugin" in low:
         return "kubectl auth plugin failed (aws eks get-token). Re-run aws sso login."
@@ -254,9 +260,9 @@ def friendly_error(stderr: str) -> str:
     return text.splitlines()[0][:300] if text else "kubectl failed"
 
 
-def kubectl(args: list[str], ctx: str | None = None, ns: str | None = None,
-            timeout: int | None = None, check: bool = True,
-            stdin: str | None = None) -> str:
+def run_kubectl(args: list[str], ctx: str | None = None, ns: str | None = None,
+                timeout: int | None = None, stdin: str | None = None) -> subprocess.CompletedProcess:
+    """Run kubectl to completion; the caller decides what a non-zero exit means."""
     cmd = [KUBECTL]
     if ctx:
         cmd += ["--context", ctx]
@@ -264,10 +270,11 @@ def kubectl(args: list[str], ctx: str | None = None, ns: str | None = None,
         cmd += ["-n", ns]
     cmd += args
     try:
-        proc = subprocess.run(
+        return subprocess.run(
             cmd,
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=timeout or TIMEOUT,
             input=stdin,
         )
@@ -275,7 +282,13 @@ def kubectl(args: list[str], ctx: str | None = None, ns: str | None = None,
         raise KubeError(f"kubectl timed out after {timeout or TIMEOUT}s: {' '.join(args)}", 504)
     except FileNotFoundError:
         raise KubeError(f"kubectl binary not found ({KUBECTL})", 500)
-    if proc.returncode != 0 and check:
+
+
+def kubectl(args: list[str], ctx: str | None = None, ns: str | None = None,
+            timeout: int | None = None, stdin: str | None = None) -> str:
+    """kubectl's stdout. A failed command always raises, so no caller can report it as done."""
+    proc = run_kubectl(args, ctx=ctx, ns=ns, timeout=timeout, stdin=stdin)
+    if proc.returncode != 0:
         raise KubeError(friendly_error(proc.stderr), 502)
     return proc.stdout
 
@@ -286,6 +299,71 @@ def kubectl_json(args: list[str], ctx: str | None = None, ns: str | None = None)
         return json.loads(out)
     except json.JSONDecodeError:
         raise KubeError("kubectl returned non-JSON output", 502)
+
+
+class Children:
+    """Long-lived kubectl processes (log follows, port-forwards), stopped when podbeat exits."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._procs: set[subprocess.Popen] = set()
+
+    def spawn(self, cmd: list[str]) -> subprocess.Popen:
+        try:
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, bufsize=0)
+        except FileNotFoundError:
+            raise KubeError(f"kubectl binary not found ({KUBECTL})", 500)
+        with self._lock:
+            self._procs.add(proc)
+        return proc
+
+    def spawn_until(self, cmd: list[str], ready_prefix: str, timeout: float) -> subprocess.Popen:
+        """Start cmd and return once it prints ready_prefix; raise with its output if it never does."""
+        proc = self.spawn(cmd)
+        settled = threading.Event()  # set on the ready line, or on exit
+        output: list[str] = []
+        ready = False
+
+        def drain() -> None:
+            nonlocal ready
+            # keep reading to EOF after the ready line: a full pipe would stall kubectl
+            for raw in proc.stdout:
+                if ready:
+                    continue
+                line = raw.decode("utf-8", "replace")
+                output.append(line)
+                if line.startswith(ready_prefix):
+                    ready = True
+                    settled.set()
+            settled.set()
+
+        threading.Thread(target=drain, daemon=True).start()
+        settled.wait(timeout)
+        if not ready:
+            self.stop(proc)
+            raise KubeError(friendly_error("".join(output)), 502)
+        return proc
+
+    def stop(self, proc: subprocess.Popen) -> None:
+        with self._lock:
+            self._procs.discard(proc)
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+    def stop_all(self) -> None:
+        with self._lock:
+            procs = list(self._procs)
+        for proc in procs:
+            self.stop(proc)
+
+
+CHILDREN = Children()
 
 
 # tiny TTL cache: kubectl is ~1s, this keeps tab switching snappy
@@ -328,7 +406,7 @@ class RestartTracker:
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._prev: dict[tuple, int] = {}
+        self._prev: dict[tuple, tuple[str, int]] = {}  # container -> (pod uid, restarts)
         self._events: list[dict] = []
         self._seq = 0
         self._load()
@@ -352,7 +430,7 @@ class RestartTracker:
                 # seed what we already know so a podbeat restart doesn't re-record
                 # the same container state as brand new history
                 key = (ev.get("ctx"), ev.get("ns"), ev.get("pod"), ev.get("container"))
-                self._prev[key] = max(int(ev.get("total") or 0), self._prev.get(key, 0))
+                self._prev[key] = (ev.get("uid") or "", int(ev.get("total") or 0))
                 self._events.append(ev)
             except (json.JSONDecodeError, TypeError, ValueError):
                 continue  # one corrupt line must never stop the server
@@ -382,33 +460,42 @@ class RestartTracker:
     def detect(self, ctx: str, ns: str, pods: list[dict]) -> None:
         with self._lock:
             for pod in pods:
-                for c in pod["containers"]:
+                for c in pod["initContainers"] + pod["containers"]:
                     key = (ctx, ns, pod["name"], c["name"])
                     count = c["restarts"]
                     prev = self._prev.get(key)
-                    self._prev[key] = count
                     if prev is None:
                         # first time we see this container: seed history from what
                         # k8s already knows, so day one isn't empty
+                        self._prev[key] = (pod["uid"], count)
                         if count > 0 and c["lastFinishedAt"]:
                             self._record(ctx, ns, pod, c, delta=count, total=count, historical=True)
                         continue
-                    if count <= prev:
+                    prev_uid, prev_count = prev
+                    if prev_uid and prev_uid != pod["uid"]:
+                        prev_count = 0  # same name, new pod (StatefulSet): its counter restarted
+                    elif prev_uid and count < prev_count:
+                        # the watcher and the UI poll in parallel, so a slower response can
+                        # carry an older count; accepting it would record the restart twice
                         continue
-                    self._record(ctx, ns, pod, c, delta=count - prev, total=count, historical=False)
+                    self._prev[key] = (pod["uid"], count)
+                    if count > prev_count:
+                        self._record(ctx, ns, pod, c, delta=count - prev_count, total=count, historical=False)
             if len(self._events) > HISTORY_MAX:
                 self._events = self._events[-HISTORY_MAX:]
 
     def _record(self, ctx: str, ns: str, pod: dict, c: dict, delta: int,
                 total: int, historical: bool) -> None:
         self._seq += 1
-        now = time.time()
+        # k8s knows when the container died; a restart from last night is not "just now"
+        ended_ago = age_seconds(c["lastFinishedAt"]) if c["lastFinishedAt"] else 0
         ev = {
             "seq": self._seq,
-            "ts": int(now - age_seconds(c["lastFinishedAt"])) if historical else int(now),
+            "ts": int(time.time()) - ended_ago,
             "ctx": ctx,
             "ns": ns,
             "pod": pod["name"],
+            "uid": pod["uid"],
             "node": pod["node"],
             "container": c["name"],
             "delta": delta,
@@ -422,17 +509,20 @@ class RestartTracker:
         self._events.append(ev)
         self._append(ev)
 
-    def since(self, after: int, limit: int = 200) -> list[dict]:
+    def since(self, after: int, limit: int, ctx: str = "", ns: str = "") -> list[dict]:
+        """Newest events after a sequence number; empty ctx / ns means any."""
         with self._lock:
-            return [e for e in self._events if e["seq"] > after][-limit:]
+            return [e for e in self._events
+                    if e["seq"] > after and ctx in ("", e["ctx"]) and ns in ("", e["ns"])][-limit:]
 
     def latest_seq(self) -> int:
         with self._lock:
             return self._seq
 
-    def count_since(self, ts: int) -> int:
+    def count_since(self, ts: int) -> dict[str, int]:
+        """Events since ts, per context: prod and qa restarts must never be summed."""
         with self._lock:
-            return sum(1 for e in self._events if e["ts"] >= ts)
+            return dict(Counter(e["ctx"] for e in self._events if e["ts"] >= ts))
 
 
 RESTARTS = RestartTracker()
@@ -441,19 +531,45 @@ RESTARTS = RestartTracker()
 # data shaping
 # --------------------------------------------------------------------------
 
+def split_init_containers(spec: dict) -> tuple[list[dict], list[dict]]:
+    """(run-to-completion init containers, long-running containers incl. native sidecars)"""
+    init = spec.get("initContainers") or []
+    sidecars = [c for c in init if c.get("restartPolicy") == "Always"]
+    return [c for c in init if c not in sidecars], sidecars + (spec.get("containers") or [])
+
+
+def init_status(pod: dict) -> str:
+    """What the init phase is stuck on ("Init:CrashLoopBackOff", "Init:0/2"), or "" when done."""
+    init_specs, _ = split_init_containers(pod["spec"])
+    statuses = {cs["name"]: cs for cs in pod["status"].get("initContainerStatuses") or []}
+    for index, spec_c in enumerate(init_specs):
+        state = (statuses.get(spec_c["name"]) or {}).get("state") or {}
+        terminated = state.get("terminated")
+        if terminated:
+            if terminated.get("exitCode") == 0:
+                continue
+            return f"Init:{terminated.get('reason') or 'Error'}"
+        reason = (state.get("waiting") or {}).get("reason")
+        if reason and reason != "PodInitializing":
+            return f"Init:{reason}"
+        return f"Init:{index}/{len(init_specs)}"
+    return ""
+
+
 def pod_status(pod: dict) -> tuple[str, bool]:
     """(human status, ready-for-traffic?)"""
     phase = pod["status"].get("phase") or "Unknown"
     statuses = pod["status"].get("containerStatuses") or []
     if (pod.get("metadata") or {}).get("deletionTimestamp"):
         return "Terminating", False
+    if phase == "Pending":
+        init = init_status(pod)
+        # an unscheduled pod has no container statuses yet: plain Pending says more
+        if init and pod["status"].get("initContainerStatuses"):
+            return init, False
     for cs in statuses:
-        state = cs.get("state") or {}
-        waiting = state.get("waiting") or {}
-        reason = waiting.get("reason")
-        if reason in ("CrashLoopBackOff", "ImagePullBackOff", "ErrImagePull",
-                      "CreateContainerConfigError", "CreateContainerError",
-                      "RunContainerError", "InvalidImageName", "OOMKilled"):
+        reason = ((cs.get("state") or {}).get("waiting") or {}).get("reason")
+        if reason:
             return reason, False
     if phase == "Running":
         ready = pod["status"].get("conditions") or []
@@ -465,9 +581,9 @@ def pod_status(pod: dict) -> tuple[str, bool]:
     if phase == "Failed":
         for cs in statuses:
             term = ((cs.get("state") or {}).get("terminated") or {})
-            if term.get("reason"):
+            if term.get("reason") and term.get("exitCode") != 0:
                 return term["reason"], False
-        return "Failed", False
+        return pod["status"].get("reason") or "Failed", False
     return phase, False
 
 
@@ -509,11 +625,14 @@ def owner_of(meta: dict) -> str:
 
 
 def uptime_seconds(containers: list[dict]) -> int:
-    """How long the pod has actually been up: since its earliest running container started."""
+    """
+    Time since the newest running container started. The oldest one would let an
+    untouched sidecar hide that the app next to it restarted a minute ago.
+    """
     started = [c["startedAt"] for c in containers if c["state"] == "running" and c["startedAt"]]
     if not started:
         return 0
-    return age_seconds(min(started))
+    return age_seconds(max(started))
 
 
 def pod_rows(ctx: str, ns: str) -> list[dict]:
@@ -523,34 +642,37 @@ def pod_rows(ctx: str, ns: str) -> list[dict]:
         meta = pod["metadata"]
         status = pod["status"]
         spec = pod["spec"]
-        spec_containers = {c["name"]: c for c in spec.get("containers") or []}
-        containers = [
-            container_info(cs, spec_containers.get(cs["name"], {}))
-            for cs in status.get("containerStatuses") or []
-        ]
+        init_specs, main_specs = split_init_containers(spec)
+        statuses = {cs["name"]: cs for cs in
+                    (status.get("initContainerStatuses") or []) + (status.get("containerStatuses") or [])}
+        init_containers = [container_info(statuses[c["name"]], c) for c in init_specs if c["name"] in statuses]
+        containers = [container_info(statuses[c["name"]], c) for c in main_specs if c["name"] in statuses]
+        every = init_containers + containers
         ready_n = sum(1 for c in containers if c["ready"])
-        total_n = len(spec.get("containers") or [])
+        total_n = len(main_specs)
         human, ready = pod_status(pod)
-        restarts = sum(c["restarts"] for c in containers)
-        last_restart_at = max((c["lastFinishedAt"] for c in containers if c["lastFinishedAt"]), default="")
-        last_reason = next((c["lastReason"] for c in containers if c["lastReason"]), "")
+        restarts = sum(c["restarts"] for c in every)
+        last_died = max(every, key=lambda c: c["lastFinishedAt"], default=None)
+        last_restart_at = last_died["lastFinishedAt"] if last_died else ""
         rows.append({
             "ns": ns,
             "name": meta["name"],
+            "uid": meta.get("uid") or "",
             "node": spec.get("nodeName") or "",
             "status": human,
             "ready": ready,
-            "readyText": f"{ready_n}/{total_n or len(containers)}",
+            "readyText": f"{ready_n}/{total_n}",
             "restarts": restarts,
             "ageSec": age_seconds(meta.get("creationTimestamp")),
             "upSec": uptime_seconds(containers),
-            "lastRestartAgoSec": age_seconds(last_restart_at) if last_restart_at else 0,
-            "lastReason": last_reason,
+            "lastRestartAgoSec": age_seconds(last_restart_at) if last_restart_at else None,
+            "lastReason": last_died["lastReason"] if last_died else "",
             "owner": owner_of(meta),
             "qos": status.get("qosClass") or "",
             "podIP": status.get("podIP") or "",
             "images": [c["image"] for c in containers],
             "containers": containers,
+            "initContainers": init_containers,
         })
     return rows
 
@@ -752,6 +874,9 @@ def generic_rows(kind: str, ctx: str, ns: str) -> list[dict]:
 # port forwards
 # --------------------------------------------------------------------------
 
+PORTS_RE = re.compile(r"^\d+(:\d+)?(\s+\d+(:\d+)?)*$")
+
+
 class PortForwards:
     """kubectl port-forward children, because `kubectl pf` does not exist."""
 
@@ -761,23 +886,19 @@ class PortForwards:
         self._next = 1
 
     def start(self, ctx: str, ns: str, pod: str, ports: str) -> dict:
-        if not re.match(r"^[0-9]+(:[0-9]+)?(\s*[0-9]+(:[0-9]+)?)*$", ports.strip()):
+        if not PORTS_RE.match(ports.strip()):
             raise KubeError("ports must look like 8080:80 (host:container)", 400)
-        cmd = [KUBECTL, "--context", ctx, "-n", ns, "port-forward", f"pod/{pod}", *ports.split()]
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        # one explicit address: by default kubectl also tries ::1, and reports success
+        # when only that works while 127.0.0.1 is taken by something else
+        cmd = [KUBECTL, "--context", ctx, "-n", ns, "port-forward", "--address", "127.0.0.1",
+               f"pod/{pod}", *ports.split()]
+        proc = CHILDREN.spawn_until(cmd, "Forwarding from", FORWARD_START_TIMEOUT)
         with self._lock:
             pid = self._next
             self._next += 1
-            item = {"id": pid, "ctx": ctx, "ns": ns, "pod": pod, "ports": ports,
-                    "proc": proc, "started": int(time.time())}
-            self._items[pid] = item
-        threading.Thread(target=self._drain, args=(proc,), daemon=True).start()
+            self._items[pid] = {"id": pid, "ctx": ctx, "ns": ns, "pod": pod, "ports": ports,
+                                "proc": proc, "started": int(time.time())}
         return {"id": pid, "pod": pod, "ports": ports, "local": ports.split(":")[0]}
-
-    def _drain(self, proc: subprocess.Popen) -> None:
-        """Read kubectl's output to EOF so a full pipe never stalls the forward."""
-        assert proc.stdout is not None
-        proc.stdout.read()
 
     def list(self) -> list[dict]:
         out = []
@@ -786,6 +907,7 @@ class PortForwards:
                 alive = item["proc"].poll() is None
                 if not alive:
                     self._items.pop(pid, None)
+                    CHILDREN.stop(item["proc"])
                     continue
                 out.append({k: item[k] for k in ("id", "pod", "ns", "ports", "started")})
         return out
@@ -795,10 +917,7 @@ class PortForwards:
             item = self._items.pop(pid, None)
         if not item:
             return False
-        try:
-            item["proc"].terminate()
-        except OSError:
-            pass
+        CHILDREN.stop(item["proc"])
         return True
 
 
@@ -828,19 +947,24 @@ _current_context_cache = (0.0, "")
 
 def background_watcher():
     """Keep restart history warm even when the UI is sitting on another tab."""
-    ctx = current_context()
-    if not ctx:
-        log("no current context; background watcher disabled")
-        return
+    while not (ctx := current_context()):
+        time.sleep(WATCH_INTERVAL)
     log(f"watching restarts in ctx={ctx} namespaces={WATCH_NAMESPACES}")
+    last_error: dict[str, str] = {}
     while True:
         for ns in WATCH_NAMESPACES:
+            error = ""
             try:
-                pods = pod_rows(ctx, ns)
-                RESTARTS.detect(ctx, ns, pods)
+                RESTARTS.detect(ctx, ns, pod_rows(ctx, ns))
             except KubeError as exc:
-                log(f"watcher {ns}: {exc.message}")
-        time.sleep(15)
+                error = exc.message
+            except Exception as exc:  # noqa: BLE001 - one odd pod must not end the watcher for good
+                error = f"{type(exc).__name__}: {exc}"
+            # an expired session fails every round; log the change, not every round
+            if error != last_error.get(ns, ""):
+                log(f"watcher {ns}: {error or 'recovered'}")
+                last_error[ns] = error
+        time.sleep(WATCH_INTERVAL)
 
 
 # --------------------------------------------------------------------------
@@ -877,7 +1001,7 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/"):
             token = self.headers.get("X-Podbeat-Token", "")
             if not token or not secrets.compare_digest(token, TOKEN):
-                raise KubeError("missing or invalid token", 403)
+                raise KubeError("missing or invalid token", 401)
 
     # -- plumbing -----------------------------------------------------------
     def _json(self, payload, status=200):
@@ -887,6 +1011,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Security-Policy", CSP)
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
 
@@ -970,8 +1096,10 @@ class Handler(BaseHTTPRequestHandler):
                 q = self.query()
                 after = clamp_int(q.get("after", 0), 0, 10**9)
                 limit = clamp_int(q.get("limit", 200), 1, 2000)
+                ctx = valid_context(q["ctx"]) if q.get("ctx") else ""
+                ns = valid_namespace(q["ns"]) if q.get("ns") else ""
                 return self._json({
-                    "events": RESTARTS.since(after, limit),
+                    "events": RESTARTS.since(after, limit, ctx, ns),
                     "latest": RESTARTS.latest_seq(),
                     "count24h": RESTARTS.count_since(int(time.time()) - 86400),
                 })
@@ -987,13 +1115,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+        # a rejected request leaves its body unread, which a kept-alive connection would
+        # parse as the next request. POSTs are rare, so never reuse their connection.
+        self.close_connection = True
         try:
             self.check_request()
             ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
             if ctype != "application/json":
                 return self._json({"error": "content-type must be application/json"}, 415)
             length = int(self.headers.get("Content-Length") or 0)
-            if length > MAX_BODY_BYTES:
+            if not 0 <= length <= MAX_BODY_BYTES:
                 return self._json({"error": "request body too large"}, 413)
             body = json.loads(self.rfile.read(length) or b"{}")
         except KubeError as exc:
@@ -1145,43 +1276,35 @@ class Handler(BaseHTTPRequestHandler):
             cmd.append("--previous")
         if follow:
             cmd.append("--follow")
+        proc = CHILDREN.spawn(cmd)
 
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Connection", "close")  # the stream ends when either side hangs up
         self.end_headers()
 
         def chunk(data: bytes):
             self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
             self.wfile.flush()
 
-        proc = None
         try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    text=True, bufsize=1)
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                chunk(line.encode())
-            proc.wait()
+            while True:
+                # the UI sends nothing on this socket, so readable means it hung up. Without
+                # watching it, a quiet pod's kubectl would outlive the closed log view.
+                readable, _, _ = select.select([proc.stdout, self.connection], [], [])
+                if self.connection in readable:
+                    return
+                data = proc.stdout.read(LOG_CHUNK_BYTES)
+                if not data:
+                    break
+                chunk(data)
+            self.wfile.write(b"0\r\n\r\n")
         except (BrokenPipeError, ConnectionResetError):
             pass
-        except Exception as exc:  # noqa: BLE001 - report the broken stream inline, keep the response alive
-            try:
-                chunk(f"\n[podbeat] stream error: {exc}\n".encode())
-            except OSError:
-                return
         finally:
-            try:
-                if proc is not None and proc.poll() is None:
-                    proc.terminate()
-            except OSError:
-                pass
-            try:
-                self.wfile.write(b"0\r\n\r\n")
-                self.wfile.flush()
-            except OSError:
-                pass
+            CHILDREN.stop(proc)
 
     def action(self, body: dict):
         action = body.get("action", "")
@@ -1201,15 +1324,15 @@ class Handler(BaseHTTPRequestHandler):
             if container:
                 args += ["-c", container]
             args += ["--", "sh", "-c", cmd]
-            out = kubectl(args, ctx=ctx, ns=ns, timeout=40, check=False)
-            return {"output": out}
+            proc = run_kubectl(args, ctx=ctx, ns=ns, timeout=EXEC_TIMEOUT)
+            return {"output": proc.stdout + proc.stderr, "exitCode": proc.returncode}
 
         if not ALLOW_WRITES:
             raise KubeError("action disabled in read-only mode (set PODBEAT_ALLOW_WRITES=1)", 403)
 
         if action == "delete-pod":
             pod = valid_name(body.get("pod") or "", "pod")
-            out = kubectl(["delete", "pod", pod, "--wait=false"], ctx=ctx, ns=ns, check=False)
+            out = kubectl(["delete", "pod", pod, "--wait=false"], ctx=ctx, ns=ns)
             CACHE.drop()
             return {"output": out}
 
@@ -1219,16 +1342,18 @@ class Handler(BaseHTTPRequestHandler):
         if action == "rollout-restart":
             kind = valid_kind(body.get("kind") or "")
             name = valid_name(body.get("name") or "")
-            out = kubectl(["rollout", "restart", kind, name], ctx=ctx, ns=ns, check=False)
+            out = kubectl(["rollout", "restart", kind, name], ctx=ctx, ns=ns)
             CACHE.drop()
             return {"output": out}
 
         if action == "scale":
             kind = valid_kind(body.get("kind") or "")
             name = valid_name(body.get("name") or "")
-            replicas = str(int(body["replicas"]))
+            replicas = str(body["replicas"])
+            if not replicas.isdecimal():
+                raise KubeError("replicas must be a non-negative number", 400)
             out = kubectl(["scale", kind, name, f"--replicas={replicas}"],
-                          ctx=ctx, ns=ns, check=False)
+                          ctx=ctx, ns=ns)
             CACHE.drop()
             return {"output": out}
 
@@ -1271,7 +1396,7 @@ class Handler(BaseHTTPRequestHandler):
         removed = sorted(k for k in before if k not in clean)
 
         live["data"] = clean
-        live.pop("managedFields", None)
+        meta.pop("managedFields", None)
         out = kubectl(["replace", "-f", "-", "-o", "json"], ctx=ctx, ns=ns,
                       stdin=json.dumps(live))
         try:
@@ -1303,6 +1428,10 @@ def migrate_state() -> None:
     log(f"migrated state from {old} to {HOME_DIR}")
 
 
+def interrupt(*_args) -> None:
+    raise KeyboardInterrupt
+
+
 def main():
     global PORT, ALLOWED_HOSTS
     args = sys.argv[1:]
@@ -1331,10 +1460,14 @@ def main():
     log(f"podbeat on http://127.0.0.1:{PORT}  (writes={'ON' if ALLOW_WRITES else 'off'})")
     if not ALLOW_WRITES:
         log("read-only mode: delete / rollout restart / exec / port-forward are locked")
+    signal.signal(signal.SIGTERM, interrupt)  # the desktop window stops us with SIGTERM
+    signal.signal(signal.SIGHUP, interrupt)   # closing the terminal
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         log("bye")
+    finally:
+        CHILDREN.stop_all()
 
 
 if __name__ == "__main__":

@@ -45,7 +45,7 @@ You get an app-grid entry, an icon, and a `podbeat` command. The window is GTK4 
 
 Per pod: containers with requests/limits, **live logs (follow, previous crashed container, timestamps)**, restart history, YAML, describe. Per deployment: rollout restart and scale. Plus port-forward and exec.
 
-`up` vs `age`: **up** is how long the current container has run; **age** is how long the pod object has existed. A pod that restarted 5 minutes ago out of a 3-day-old pod shows `up 5m` / `age 3d`.
+`up` vs `age`: **up** is how long since any container in the pod last (re)started; **age** is how long the pod object has existed. A pod that restarted 5 minutes ago out of a 3-day-old pod shows `up 5m` / `age 3d`.
 
 ## Editing configmaps
 
@@ -102,4 +102,5 @@ podbeat-app.py    native window + server supervisor
 podbeat.sh        browser launcher
 install.sh        app-grid installer
 static/           index.html, app.js, style.css, icon.svg — no framework, no build
+tests/            python3 -m unittest discover tests — runs against a fake kubectl, no cluster
 ```

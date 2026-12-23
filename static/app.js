@@ -20,19 +20,23 @@ const state = {
   watch: [],
   rows: [],          // rows of the active tab
   selIdx: -1,
+  selKey: null,      // identity of the selected row; its index moves when the table re-sorts
   selected: null,    // {kind, ns, name, row}
   drawerTab: '',
   detail: {},        // cache: key -> payload (dropped on refresh)
   writes: false,
   lastRestartSeq: null,
   logAbort: null,
+  logPrevious: false,  // open the next log view on the previous container
+  editorDirty: null,   // () => bool while a configmap is being edited
   sort: {
     pods: { key: 'upSec', dir: 1 },
     restarts: { key: 'ts', dir: -1 },
-    default: { key: 'name', dir: 1 },
+    events: { key: 'lastSeenAgoSec', dir: 1 },
   },
   tick: 0,
-  stuck: false,
+  connected: false,  // false = tick() keeps retrying connect()
+  ticking: false,
   token: '',
   prodPattern: 'prod',
 };
@@ -55,8 +59,13 @@ function esc(value) {
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
+// null = it never happened
+function within(ageSec, limit) {
+  return ageSec != null && ageSec < limit;
+}
+
 function fmtAge(sec) {
-  if (!sec || sec < 0) return '-';
+  if (sec == null || sec < 0) return '-';
   if (sec < 60) return sec + 's';
   if (sec < 3600) return Math.floor(sec / 60) + 'm';
   if (sec < 86400) return Math.floor(sec / 3600) + 'h';
@@ -75,13 +84,16 @@ function fmtDur(sec) {
   return Math.floor(sec / 86400) + 'd';
 }
 
-function danger(status) {
-  if (['CrashLoopBackOff', 'Error', 'Failed', 'OOMKilled', 'ImagePullBackOff',
-    'ErrImagePull', 'CreateContainerConfigError', 'Evicted', 'InvalidImageName',
-    'RunContainerError', 'NotReady'].includes(status)) return 's-bad';
-  if (['Pending', 'Terminating', 'ContainerCreating', 'PodInitializing', 'Unknown'].includes(status)) return 's-warn';
-  if (status === 'Succeeded' || status === 'Completed') return 's-done';
-  return 's-running';
+// Anything not listed here is an error reason, so a new or rare one shows red, not green.
+const STATUS_CLASS = {
+  Running: 's-running', Completed: 's-done', Succeeded: 's-done',
+  Pending: 's-warn', Terminating: 's-warn', ContainerCreating: 's-warn',
+  PodInitializing: 's-warn', Unknown: 's-warn',
+};
+
+function statusClass(status) {
+  if (/^Init:\d/.test(status)) return 's-warn';
+  return STATUS_CLASS[status] || 's-bad';
 }
 
 function restartClass(n) {
@@ -99,11 +111,29 @@ function beatGlyph(live, cls = '') {
   return `<svg class="${classes}" viewBox="0 0 15 14" width="15" height="10" aria-hidden="true"><path d="${path}"/></svg>`;
 }
 
+async function loadHealth() {
+  const res = await fetch('/api/health');
+  if (!res.ok) throw new Error('podbeat server is not answering');
+  const health = await res.json();
+  state.writes = health.writes;
+  state.watch = health.watch;
+  state.prodPattern = health.prodPattern;
+  state.token = health.token;
+}
+
+// Every /api call carries the per-launch token from /api/health; without it the
+// server refuses (that is what stops other websites from driving us). A restarted
+// server has a new token and answers 401, so fetch it again and retry once.
+async function authFetch(path, opts = {}) {
+  const send = () => fetch(path, { ...opts, headers: { ...opts.headers, 'X-Podbeat-Token': state.token } });
+  const res = await send();
+  if (res.status !== 401) return res;
+  await loadHealth();
+  return send();
+}
+
 async function api(path, opts = {}) {
-  // every call carries the per-launch token from /api/health; without it the
-  // server refuses /api/* (that is what stops other websites from driving us)
-  const headers = Object.assign({ 'X-Podbeat-Token': state.token }, opts.headers || {});
-  const res = await fetch(path, Object.assign({}, opts, { headers }));
+  const res = await authFetch(path, opts);
   const type = res.headers.get('content-type') || '';
   const body = type.includes('json') ? await res.json() : await res.text();
   if (!res.ok) throw new Error((body && body.error) || body || res.statusText);
@@ -160,6 +190,7 @@ async function copy(text, label) {
 let modalResolve = null;
 
 function uiConfirm(title, body, okLabel = 'confirm', danger = true) {
+  closeModal(false);
   return new Promise((resolve) => {
     modalResolve = resolve;
     $('#modal-title').textContent = title;
@@ -186,59 +217,92 @@ $('#modal').addEventListener('click', (e) => { if (e.target.id === 'modal') clos
 
 /* ---------- api calls ---------- */
 
+// EKS ARNs all end in the same place; show "cluster · account" so prod/qa are obvious
+function contextLabel(name) {
+  const m = name.match(/^arn:aws:eks:[^:]+:(\d+):cluster\/(.+)$/);
+  return m ? `${m[2]} · ${m[1]}` : name;
+}
+
 async function loadContexts() {
   const data = await api('/api/contexts');
   const sel = $('#ctx');
-  const current = data.contexts.find(c => c.current) || data.contexts[0];
-  // EKS ARNs all end in the same place; show "cluster · account" so prod/qa are obvious
-  const label = (name) => {
-    const m = name.match(/^arn:aws:eks:[^:]+:(\d+):cluster\/(.+)$/);
-    return m ? `${m[2]} · ${m[1]}` : name;
-  };
-  sel.innerHTML = data.contexts.map(c =>
-    `<option value="${esc(c.name)}" title="${esc(c.name)}"${c === current ? ' selected' : ''}>${esc(label(c.name))}</option>`
-  ).join('');
-  state.ctx = (current && current.name) || sel.value;
-  sel.value = state.ctx;
+  // a reconnect must keep the context the user picked, not jump back to kubectl's
   const picked = data.contexts.find(c => c.name === state.ctx);
-  if (picked && picked.namespace) state.ns = picked.namespace;
+  const current = picked || data.contexts.find(c => c.current) || data.contexts[0];
+  if (!current) throw new Error('no contexts in your kubeconfig');
+  sel.innerHTML = data.contexts.map(c =>
+    `<option value="${esc(c.name)}" title="${esc(c.name)}"${c === current ? ' selected' : ''}>${esc(contextLabel(c.name))}</option>`
+  ).join('');
+  state.ctx = current.name;
+  if (!picked) state.ns = current.namespace;
   sel.onchange = async () => {
+    if (!await leaveEditor()) { sel.value = state.ctx; return; }
     closeDrawer();
     state.ctx = sel.value;
-    const next = data.contexts.find(c => c.name === sel.value);
-    state.ns = next?.namespace || 'default';
-    state.detail = {};
-    try {
-      await loadNamespaces();
-      refresh();
-    } catch (err) {
-      banner(err.message);
-      $('#ns').innerHTML = '<option>unavailable</option>';
-      $('#view').innerHTML = `<div class="empty">${esc(state.ctx)} is unreachable<br><span class="muted">${esc(err.message)}</span></div>`;
-      state.stuck = true;
-    }
+    state.ns = data.contexts.find(c => c.name === sel.value).namespace;
+    clearData();
+    await connect();
   };
+}
+
+// nothing from the previous context or namespace may stay on screen or in cache
+function clearData() {
+  state.pods = [];
+  state.nodes = [];
+  state.detail = {};
+  $('#view').innerHTML = skeletonTable();
 }
 
 async function loadNamespaces() {
-  const data = await api('/api/namespaces?ctx=' + encodeURIComponent(state.ctx));
+  const ctx = state.ctx;
+  let names;
+  try {
+    names = (await api('/api/namespaces?ctx=' + encodeURIComponent(ctx))).namespaces;
+  } catch (err) {
+    // many users may not list namespaces but can still work inside their own
+    if (!rbacBlocked(err.message)) throw err;
+    names = [state.ns];
+  }
+  if (ctx !== state.ctx) return;
   const sel = $('#ns');
-  const current = data.namespaces.includes(state.ns) ? state.ns : (data.namespaces.includes('default') ? 'default' : data.namespaces[0]);
-  sel.innerHTML = data.namespaces.map(n =>
+  const current = names.includes(state.ns) ? state.ns : (names.includes('default') ? 'default' : names[0]);
+  sel.innerHTML = names.map(n =>
     `<option value="${esc(n)}"${n === current ? ' selected' : ''}>${esc(n)}</option>`
   ).join('');
   state.ns = sel.value;
-  sel.onchange = () => { closeDrawer(); state.ns = sel.value; state.detail = {}; refresh(); };
+  sel.onchange = async () => {
+    if (!await leaveEditor()) { sel.value = state.ns; return; }
+    closeDrawer();
+    state.ns = sel.value;
+    clearData();
+    refresh();
+  };
 }
 
 async function loadPods() {
-  const data = await api(`/api/pods?ctx=${encodeURIComponent(state.ctx)}&ns=${encodeURIComponent(state.ns)}`);
+  const { ctx, ns } = state;
+  const data = await api(`/api/pods?ctx=${encodeURIComponent(ctx)}&ns=${encodeURIComponent(ns)}`);
+  if (ctx !== state.ctx || ns !== state.ns) return;
   state.pods = data.pods;
   state.summary = data.summary;
   $('#n-pods').textContent = data.summary.problems ? `${data.summary.problems}!` : data.summary.total;
   $('#n-pods').style.color = data.summary.problems ? 'var(--bad)' : '';
-  if (state.tab === 'pods') render();
-  return data;
+  refreshOpenPod();
+}
+
+// the open pod panel follows the list instead of freezing at the moment it was opened
+function refreshOpenPod() {
+  const sel = state.selected;
+  if (!sel || sel.kind !== 'pods') return;
+  const row = state.pods.find(p => p.name === sel.name && p.ns === sel.ns);
+  if (!row) return;
+  sel.row = row;
+  if (state.drawerTab === 'overview' && !selectingText()) $('#d-body').innerHTML = podOverview(sel);
+}
+
+// re-rendering would drop the text the user is selecting to copy
+function selectingText() {
+  return !window.getSelection().isCollapsed;
 }
 
 async function pollRestarts(silent = false) {
@@ -248,19 +312,20 @@ async function pollRestarts(silent = false) {
   state.lastRestartSeq = data.latest;
   const badge = $('#n-restarts');
   if (badge) {
-    badge.textContent = data.count24h || '';
-    badge.style.color = data.count24h ? 'var(--warn)' : '';
+    const count = data.count24h[state.ctx] || 0;
+    badge.textContent = count || '';
+    badge.style.color = count ? 'var(--warn)' : '';
   }
   if (first || silent) return;
   for (const ev of data.events) {
     if (ev.historical) continue;
+    const here = ev.ctx === state.ctx;
     toast(
       `<div class="t-pod">${esc(ev.pod)}</div>
-       <div class="t-meta">restarted · ${esc(ev.reason)}${ev.exitCode != null ? ' · exit ' + ev.exitCode : ''}${ev.ranForSec ? ' · ran ' + fmtDur(ev.ranForSec) : ''}</div>`,
-      { onClick: () => openPodByName(ev.ns, ev.pod) }
+       <div class="t-meta">${here ? '' : `on ${esc(contextLabel(ev.ctx))} · `}restarted · ${esc(ev.reason)}${ev.exitCode != null ? ' · exit ' + ev.exitCode : ''}${ev.ranForSec ? ' · ran ' + fmtDur(ev.ranForSec) : ''}</div>`,
+      { onClick: () => { if (here) openPodByName(ev.ns, ev.pod); } }
     );
   }
-  if (data.events.length && state.tab === 'restarts') render();
 }
 
 async function loadForwards() {
@@ -281,7 +346,7 @@ function skeletonTable(cells = 9, rows = 14) {
 }
 
 function table(columns, rows, opts = {}) {
-  const sort = opts.sortKey ? state.sort[opts.sortKey] : null;
+  const sort = opts.sortKey ? currentSort(opts.sortKey) : null;
   const html = [];
   html.push('<table><thead><tr>');
   for (const c of columns) {
@@ -304,22 +369,46 @@ function table(columns, rows, opts = {}) {
   return html.join('');
 }
 
-function bindTable(handler) {
+function currentSort(tab) {
+  return state.sort[tab] || (state.sort[tab] = { key: 'name', dir: 1 });
+}
+
+function rowKey(row) {
+  return row.seq != null ? row.seq : row.name;  // restart events have no name of their own
+}
+
+function setRows(rows) {
+  state.rows = rows;
+  state.selIdx = rows.findIndex(r => rowKey(r) === state.selKey);
+}
+
+function selectRow(idx) {
+  state.selIdx = idx;
+  state.selKey = rowKey(state.rows[idx]);
+  $$('#view tbody tr[data-idx]').forEach(tr => tr.classList.toggle('sel', Number(tr.dataset.idx) === idx));
+}
+
+function clearSelection() {
+  state.selIdx = -1;
+  state.selKey = null;
+}
+
+function bindTable() {
   const view = $('#view');
   view.querySelectorAll('thead th[data-sort]').forEach(th => {
     th.onclick = () => {
       const key = th.dataset.sort;
       if (!key) return;
-      const s = state.sort[state.tab] || (state.sort[state.tab] = { key, dir: 1 });
+      const s = currentSort(state.tab);
       if (s.key === key) s.dir = -s.dir; else { s.key = key; s.dir = 1; }
       render();
     };
   });
   view.querySelectorAll('tbody tr[data-idx]').forEach(tr => {
     tr.onclick = (e) => {
-      if (e.target.closest('button')) return;
-      state.selIdx = Number(tr.dataset.idx);
-      handler(state.rows[state.selIdx]);
+      if (e.target.closest('button') || selectingText()) return;
+      selectRow(Number(tr.dataset.idx));
+      openRow(state.rows[state.selIdx]);
     };
   });
 }
@@ -363,9 +452,9 @@ function rbacBlocked(message) {
 function blockedPanel(what, message) {
   return `
     <div class="empty">
-      <div style="font-size:14px;color:var(--fg);margin-bottom:8px">${esc(what)} are blocked for your user</div>
-      <div style="font-family:var(--mono);font-size:11px;color:var(--dim);margin-bottom:12px">${esc(message)}</div>
-      <div style="font-size:12px;color:var(--dim);max-width:640px;margin:0 auto;line-height:1.6">
+      <div class="blocked-title">${esc(what)} are blocked for your user</div>
+      <div class="blocked-reason">${esc(message)}</div>
+      <div>
         That's an RBAC limit on your cluster user, not a podbeat bug.<br>
         Everything else still works: pods, logs, nodes, deploys, services, configmaps.<br>
         Restart history comes from podbeat's own watcher, so you don't need events for that.
@@ -388,31 +477,31 @@ function renderPods() {
   const f = state.filter;
   let rows = state.pods.filter(p => searchMatch(p, ['name', 'node', 'owner', 'status', 'images', 'ns']));
   if (f === 'problems') rows = rows.filter(p => isProblem(p.status));
-  if (f === 'restarted') rows = rows.filter(p => p.lastRestartAgoSec > 0 && p.lastRestartAgoSec < 86400);
-  if (f === 'crash') rows = rows.filter(p => p.status === 'CrashLoopBackOff' || p.lastReason === 'OOMKilled');
-  if (f === 'notready') rows = rows.filter(p => !p.ready);
-  const s = state.sort.pods;
+  if (f === 'restarted') rows = rows.filter(p => within(p.lastRestartAgoSec, 86400));
+  if (f === 'crash') rows = rows.filter(p => p.status.endsWith('CrashLoopBackOff') || p.lastReason === 'OOMKilled');
+  if (f === 'notready') rows = rows.filter(p => !p.ready && p.status !== 'Completed');
+  const s = currentSort('pods');
   rows = sortRows(rows, s.key, s.dir);
-  state.rows = rows;
+  setRows(rows);
 
   const cols = [
     { key: 'name', label: 'pod', cls: 'name', render: p => esc(p.name) },
     {
       key: 'status', label: 'status', render: p =>
-        `<span class="${danger(p.status)}">${esc(p.status)}</span>` +
+        `<span class="${statusClass(p.status)}">${esc(p.status)}</span>` +
         (p.status === 'Running' && !p.ready ? ' <span class="tag warn">not ready</span>' : '')
     },
     { key: 'readyText', label: 'ready', cls: 'mono' },
     {
       key: 'restarts', label: 'restarts', num: true, render: p => {
         if (!p.restarts) return `<span class="r0">${beatGlyph(false, 'flat')}0</span>`;
-        const fresh = p.lastRestartAgoSec > 0 && p.lastRestartAgoSec < 3600;
-        return `<span class="${restartClass(p.restarts)}">${beatGlyph(fresh, fresh ? '' : (p.lastRestartAgoSec < 86400 ? 'warn' : ''))}${p.restarts}</span>`;
+        const fresh = within(p.lastRestartAgoSec, 3600);
+        return `<span class="${restartClass(p.restarts)}">${beatGlyph(fresh, fresh ? '' : (within(p.lastRestartAgoSec, 86400) ? 'warn' : ''))}${p.restarts}</span>`;
       }
     },
     {
       key: 'lastRestartAgoSec', label: 'last restart', cls: 'mono', render: p => {
-        if (!p.lastRestartAgoSec) return '<span class="r0">never</span>';
+        if (p.lastRestartAgoSec == null) return '<span class="r0">never</span>';
         return `<span class="${p.lastRestartAgoSec < 3600 ? 's-bad' : 's-warn'}">${fmtAge(p.lastRestartAgoSec)} ago</span>` +
           (p.lastReason ? ` <span class="tag bad">${esc(p.lastReason)}</span>` : '');
       }
@@ -439,17 +528,17 @@ function renderPods() {
     <div class="filters">
       <button class="chip ${f === 'all' ? 'on' : ''}" data-filter="all">all (${state.pods.length})</button>
       <button class="chip ${f === 'problems' ? 'on' : ''}" data-filter="problems">problems (${sm.problems || 0})</button>
-      <button class="chip ${f === 'restarted' ? 'on' : ''}" data-filter="restarted">restarted &lt;24h (${state.pods.filter(p => p.lastRestartAgoSec && p.lastRestartAgoSec < 86400).length})</button>
+      <button class="chip ${f === 'restarted' ? 'on' : ''}" data-filter="restarted">restarted &lt;24h (${state.pods.filter(p => within(p.lastRestartAgoSec, 86400)).length})</button>
       <button class="chip ${f === 'crash' ? 'on' : ''}" data-filter="crash">crashloop/oom</button>
       <button class="chip ${f === 'notready' ? 'on' : ''}" data-filter="notready">not ready</button>
       <span class="spacer"></span>
       <span class="muted">${state.pods.length} pods · ${sm.nodes || 0} nodes · ${sm.restarts || 0} total restarts</span>
     </div>
-    ${table(cols, rows, { sortKey: 'pods', rowClass: p => isProblem(p.status) ? 'dim' : '' })}`;
+    ${table(cols, rows, { sortKey: 'pods', rowClass: p => p.status === 'Completed' ? 'dim' : '' })}`;
 
-  bindTable(row => openPod(row));
+  bindTable();
   $$('#view .chip').forEach(chip => {
-    chip.onclick = () => { state.filter = chip.dataset.filter; state.selIdx = -1; render(); };
+    chip.onclick = () => { state.filter = chip.dataset.filter; clearSelection(); render(); };
   });
 }
 
@@ -457,8 +546,9 @@ function renderPods() {
 
 function renderNodes() {
   let rows = state.nodes.filter(n => searchMatch(n, ['name', 'instanceType', 'nodegroup', 'zone', 'capacityType']));
-  rows = sortRows(rows, state.sort.nodes ? state.sort.nodes.key : 'name', state.sort.nodes ? state.sort.nodes.dir : 1);
-  state.rows = rows;
+  const s = currentSort('nodes');
+  rows = sortRows(rows, s.key, s.dir);
+  setRows(rows);
   const cols = [
     { key: 'short', label: 'node', cls: 'name', render: n => esc(n.short), title: n => n.name },
     { key: 'instanceType', label: 'type', cls: 'mono' },
@@ -471,25 +561,24 @@ function renderNodes() {
     { key: 'mem', label: 'mem', num: true, render: n => esc(n.memText) },
   ];
   $('#view').innerHTML = `
-    ${state.nodeNote ? `<div class="banner" style="display:block">${esc(state.nodeNote)} — showing what node metrics expose (nodes are RBAC-locked for your IAM user).</div>` : ''}
+    ${state.nodeNote ? `<div class="banner">${esc(state.nodeNote)} — showing what node metrics expose (nodes are RBAC-locked for your IAM user).</div>` : ''}
     ${table(cols, rows, { sortKey: 'nodes' })}`;
-  bindTable(row => {
-    // nodes are read-only here; the useful action is "show me the pods on it"
-    switchTab('pods');
-    $('#search').value = row.short;
-    state.q = row.short;
-    render();
-  });
+  bindTable();
 }
 
 /* ---------- render: restarts ---------- */
 
+function restartsQuery(ns) {
+  return `/api/restarts?after=0&limit=500&ctx=${encodeURIComponent(state.ctx)}&ns=${encodeURIComponent(ns)}`;
+}
+
 async function renderRestarts() {
-  const data = await api('/api/restarts?after=0&limit=500');
-  const mine = data.events.filter(e => !state.ns || e.ns === state.ns || e.ns === '');
-  const s = state.sort.restarts;
-  const events = sortRows(mine, s.key, s.dir);
-  state.rows = events;
+  const view = viewKey();
+  const data = await api(restartsQuery(state.ns));
+  if (view !== viewKey()) return;
+  const s = currentSort('restarts');
+  const events = sortRows(data.events, s.key, s.dir);
+  setRows(events);
   const cols = [
     { key: 'ts', label: 'when', cls: 'mono', render: e => {
       const fresh = e.ts > Math.floor(Date.now() / 1000) - 3600;
@@ -506,11 +595,7 @@ async function renderRestarts() {
   $('#view').innerHTML = events.length
     ? table(cols, events, { sortKey: 'restarts' })
     : `<div class="empty">${beatGlyph(false, 'flat')} steady — no restarts recorded<br><span class="muted">watcher is polling namespace(s): ${esc(state.watch.join(', ') || 'none configured')}</span></div>`;
-  bindTable(e => {
-    state.ns = e.ns;
-    $('#ns').value = e.ns;
-    openPodByName(e.ns, e.pod);
-  });
+  bindTable();
 }
 
 /* ---------- render: generic (deployments/services/cm/secrets/events) ---------- */
@@ -576,44 +661,47 @@ const GENERIC = {
 async function renderGeneric(kind) {
   const conf = GENERIC[kind];
   if (!conf) throw new Error(`this tab has no columns for kind ${kind}`);
+  const view = viewKey();
   const data = await api(`/api/resources?kind=${kind}&ctx=${encodeURIComponent(state.ctx)}&ns=${encodeURIComponent(state.ns)}`);
+  if (view !== viewKey()) return;
   let rows = data.rows.filter(r => searchMatch(r, conf.fields));
-  const s = state.sort[kind] || { key: kind === 'events' ? 'lastSeenAgoSec' : 'name', dir: 1 };
+  const s = currentSort(kind);
   rows = sortRows(rows, s.key, s.dir);
-  state.rows = rows;
+  setRows(rows);
   $('#view').innerHTML = table(conf.cols, rows, {
     sortKey: kind,
     rowClass: conf.rowClass,
   });
-  bindTable(row => {
-    if (kind === 'events') {
-      if (row.objectKind === 'Pod') openPodByName(state.ns, row.objectName);
-      else openObject(kind, row.name, row);
-    } else {
-      openObject(kind, row.name, row);
-    }
-  });
+  bindTable();
 }
 
 /* ---------- render dispatch ---------- */
 
+// what the main view is showing; a response for anything else arrived too late
+function viewKey() {
+  return `${state.ctx}|${state.ns}|${state.tab}`;
+}
+
 async function render() {
+  const view = viewKey();
   banner('');
   try {
     if (state.tab === 'pods') { renderPods(); }
     else if (state.tab === 'nodes') {
       if (!state.nodes.length) $('#view').innerHTML = skeletonTable(9);
       const data = await api(`/api/nodes?ctx=${encodeURIComponent(state.ctx)}&ns=${encodeURIComponent(state.ns)}`);
+      if (view !== viewKey()) return;
       state.nodes = data.nodes; state.nodeNote = data.note;
       renderNodes();
     }
     else if (state.tab === 'restarts') { await renderRestarts(); }
     else { await renderGeneric(state.tab); }
   } catch (err) {
+    if (view !== viewKey()) return;
     banner(err.message);
     if (rbacBlocked(err.message) && (state.tab === 'secrets' || state.tab === 'events')) {
       $('#view').innerHTML = blockedPanel(state.tab, err.message);
-    } else if (!$('#view').innerHTML.trim() || $('#view').innerHTML.includes('loading')) {
+    } else if ($('#view .skeleton')) {
       $('#view').innerHTML = `<div class="empty">${esc(err.message)}</div>`;
     }
   }
@@ -624,22 +712,40 @@ async function refresh() {
   try {
     if (state.tab !== 'nodes') await loadPods();
     await render();
-    state.stuck = false;
   } catch (err) {
     banner(err.message);
-    if (/unreachable|expired|timed out|connection refused/i.test(err.message)) state.stuck = true;
+    if (/unreachable|expired|timed out|not answering/i.test(err.message)) state.connected = false;
   }
   loadForwards();
 }
 
-function switchTab(tab) {
+async function switchTab(tab) {
+  if (!await leaveEditor()) return;
   // a leftover detail panel on top of another tab is just clutter
   if (!$('#drawer').hidden) closeDrawer();
   state.tab = tab;
-  state.selIdx = -1;
+  clearSelection();
   $$('#tabs button[data-tab]').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
   if (tab === 'nodes') state.nodes = [];
-  render();
+  if (tab !== 'pods') $('#view').innerHTML = skeletonTable();
+  await render();
+}
+
+// the one place that decides what opening a row means, for click and enter alike
+function openRow(row) {
+  if (!row) return;
+  if (state.tab === 'pods') return openPod(row);
+  if (state.tab === 'nodes') return showPodsOnNode(row);
+  if (state.tab === 'restarts') return openPodByName(row.ns, row.pod);
+  if (state.tab === 'events' && row.objectKind === 'Pod') return openPodByName(state.ns, row.objectName);
+  return openObject(state.tab, row.name, row);
+}
+
+// nodes are read-only here; the useful action is "show me the pods on it"
+async function showPodsOnNode(node) {
+  $('#search').value = node.short;
+  state.q = node.short;
+  await switchTab('pods');
 }
 
 /* ---------- drawer ---------- */
@@ -671,27 +777,50 @@ function closeDrawer() {
   state.drawerTab = '';
 }
 
-function openPod(row) {
-  state.selected = { kind: 'pods', ns: row.ns || state.ns, name: row.name, row };
-  state.drawerTab = 'overview';
+async function openDrawer(selected) {
+  if (!await leaveEditor()) return;
+  state.selected = selected;
+  state.drawerTab = (DRAWER_TABS[selected.kind] || ['overview'])[0];
   showDrawer();
   renderDrawer();
+}
+
+function openPod(row) {
+  return openDrawer({ kind: 'pods', ns: row.ns, name: row.name, row });
 }
 
 function openPodByName(ns, name) {
-  const row = state.pods.find(p => p.name === name && p.ns === ns);
-  if (row) return openPod(row);
-  state.selected = { kind: 'pods', ns, name, row: null };
-  state.drawerTab = 'overview';
-  showDrawer();
-  renderDrawer();
+  const row = state.pods.find(p => p.name === name && p.ns === ns) || null;
+  return openDrawer({ kind: 'pods', ns, name, row });
 }
 
 function openObject(kind, name, row) {
-  state.selected = { kind, ns: state.ns, name, row };
-  state.drawerTab = (DRAWER_TABS[kind] || ['overview'])[0];
-  showDrawer();
+  return openDrawer({ kind, ns: state.ns, name, row });
+}
+
+async function switchDrawerTab(tab) {
+  if (!state.selected || !await leaveEditor()) return;
+  state.drawerTab = tab;
   renderDrawer();
+}
+
+// false = the user chose to stay with their unsaved edits
+async function leaveEditor() {
+  if (state.editorDirty && state.editorDirty()
+      && !await uiConfirm('Discard your edits?', 'This configmap has changes you have not saved.', 'discard')) {
+    return false;
+  }
+  state.editorDirty = null;
+  return true;
+}
+
+async function dismissDrawer() {
+  if (await leaveEditor()) closeDrawer();
+}
+
+// true when a response arrives after the user moved to another object or drawer tab
+function drawerMoved(sel, tab) {
+  return state.selected !== sel || state.drawerTab !== tab;
 }
 
 function renderDrawer() {
@@ -710,7 +839,7 @@ function renderDrawer() {
     `<button data-dtab="${t}" class="${t === state.drawerTab ? 'active' : ''}">${t}</button>`
   ).join('');
   $$('#d-tabs button').forEach(b => {
-    b.onclick = () => { state.drawerTab = b.dataset.dtab; renderDrawer(); };
+    b.onclick = () => switchDrawerTab(b.dataset.dtab);
   });
   renderDrawerBody();
 }
@@ -736,20 +865,21 @@ function renderDrawerBody() {
 function podOverview(sel) {
   const row = sel.row;
   if (!row) return '<div class="empty">pod not in the current list (different namespace?)</div>';
-  const containers = (row.containers || []).map(c => `
+  const every = [...row.initContainers.map(c => ({ ...c, init: true })), ...row.containers];
+  const containers = every.map(c => `
     <tr>
-      <td class="name">${esc(c.name)}</td>
-      <td><span class="${c.ready ? 's-running' : 's-bad'}">${c.ready ? 'ready' : c.state}</span></td>
+      <td class="name">${esc(c.name)}${c.init ? ' <span class="tag">init</span>' : ''}</td>
+      <td><span class="${c.ready ? 's-running' : c.reason === 'Completed' ? 's-done' : 's-bad'}">${c.ready ? 'ready' : c.state}</span></td>
       <td class="mono">${esc(c.state)}${c.reason ? ' · ' + esc(c.reason) : ''}</td>
       <td class="num"><span class="${restartClass(c.restarts)}">${c.restarts}</span></td>
       <td class="mono">${c.lastReason ? esc(c.lastReason) : '-'}${c.lastExitCode != null ? ' / exit ' + c.lastExitCode : ''}</td>
       <td class="num mono">${c.ranForSec ? fmtDur(c.ranForSec) : '-'}</td>
-      <td class="mono">${esc(c.cpuReq ? c.cpuReq * 1000 + 'm' : '-')} / ${esc(c.cpuLim ? c.cpuLim * 1000 + 'm' : '-')}</td>
+      <td class="mono">${esc(c.cpuReq ? Math.round(c.cpuReq * 1000) + 'm' : '-')} / ${esc(c.cpuLim ? Math.round(c.cpuLim * 1000) + 'm' : '-')}</td>
       <td class="mono">${esc(c.memReq ? Math.round(c.memReq / 1048576) + 'Mi' : '-')} / ${esc(c.memLim ? Math.round(c.memLim / 1048576) + 'Mi' : '-')}</td>
     </tr>`).join('');
 
   const d = [
-    ['status', `<span class="${danger(row.status)}">${esc(row.status)}</span>`],
+    ['status', `<span class="${statusClass(row.status)}">${esc(row.status)}</span>`],
     ['namespace', esc(row.ns)],
     ['node', esc(row.node || '-')],
     ['owner', esc(row.owner || '-')],
@@ -757,19 +887,19 @@ function podOverview(sel) {
     ['up', row.upSec ? `${fmtDur(row.upSec)} <span class="muted">(pod age ${fmtAge(row.ageSec)})</span>` : '-'],
     ['age', fmtAge(row.ageSec)],
     ['restarts', `<span class="${restartClass(row.restarts)}">${row.restarts}</span>` +
-      (row.lastRestartAgoSec ? ` <span class="muted">last ${fmtAge(row.lastRestartAgoSec)} ago · ${esc(row.lastReason || '')}</span>` : '')],
+      (row.lastRestartAgoSec != null ? ` <span class="muted">last ${fmtAge(row.lastRestartAgoSec)} ago · ${esc(row.lastReason || '')}</span>` : '')],
     ['cpu / mem', `${esc(row.cpuText)} / ${esc(row.memText)}`],
-    ['pod ip', esc((row.containers && row.podIP) || '-')],
+    ['pod ip', esc(row.podIP || '-')],
   ].map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v}</dd>`).join('');
 
   return `
     <dl class="kv">${d}</dl>
-    <h4 style="margin:16px 0 6px;font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.4px">containers</h4>
+    <h4 class="section">containers</h4>
     <table>
       <thead><tr><th>container</th><th>state</th><th>detail</th><th class="num">restarts</th><th>last exit</th><th class="num">ran for</th><th>cpu req/lim</th><th>mem req/lim</th></tr></thead>
       <tbody>${containers}</tbody>
     </table>
-    <div class="toolbar" style="margin-top:10px">
+    <div class="toolbar below">
       <button class="btn" data-act="prev-logs">logs of previous (crashed) container</button>
       <button class="btn" data-act="copy-cmd">copy kubectl describe</button>
     </div>`;
@@ -781,6 +911,7 @@ async function mountObjectOverview(sel) {
   const key = objectCacheKey('obj', sel);
   try {
     const data = await cachedGet(key, () => api(`/api/object?${objectQuery(sel)}`));
+    if (drawerMoved(sel, 'overview')) return;
     const obj = data.object || {};
     const spec = obj.spec || {};
     const status = obj.status || {};
@@ -797,9 +928,10 @@ async function mountObjectOverview(sel) {
     ).join('');
     body.innerHTML = `
       <dl class="kv">${pairs.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v}</dd>`).join('')}</dl>
-      ${conditions ? `<h4 style="margin:16px 0 6px;font-size:11px;color:var(--dim);text-transform:uppercase">conditions</h4>
+      ${conditions ? `<h4 class="section">conditions</h4>
       <table><thead><tr><th>type</th><th>status</th><th>message</th></tr></thead><tbody>${conditions}</tbody></table>` : ''}`;
   } catch (err) {
+    if (drawerMoved(sel, 'overview')) return;
     body.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
   }
 }
@@ -812,6 +944,7 @@ async function mountData(sel) {
   try {
     if (sel.kind === 'secrets') {
       const data = await api(`/api/secret?ctx=${encodeURIComponent(state.ctx)}&ns=${encodeURIComponent(sel.ns)}&name=${encodeURIComponent(sel.name)}`);
+      if (drawerMoved(sel, 'data')) return;
       const entries = Object.entries(data.data || {});
       body.innerHTML = `
         <div class="toolbar">
@@ -822,34 +955,22 @@ async function mountData(sel) {
         ${entries.map(([k, v]) => `
           <details class="cm-key">
             <summary>${esc(k)} <span class="muted">(${v.length} chars)</span></summary>
-            <div class="sec-value" data-secret="${esc(k)}" style="filter:blur(4px)">${esc(v)}</div>
+            <div class="sec-value blurred">${esc(v)}</div>
           </details>`).join('')}`;
       const btn = $('#reveal');
       if (btn) btn.onclick = () => {
-        $$('.sec-value').forEach(el => { el.style.filter = 'none'; });
+        $$('.sec-value').forEach(el => el.classList.remove('blurred'));
         btn.textContent = 'values revealed';
         btn.disabled = true;
       };
       return;
     }
     const data = await cachedGet(objectCacheKey('obj', sel), () => api(`/api/object?${objectQuery(sel)}`));
+    if (drawerMoved(sel, 'data')) return;
     const obj = data.object || {};
-    if (sel.kind === 'configmaps') return renderConfigMapView(sel, obj);
-    const entries = Object.entries(obj.data || {});
-    body.innerHTML = `
-      <div class="toolbar">
-        <span class="muted">${entries.length} keys${obj.immutable ? ' · immutable' : ''}</span>
-        <span class="spacer"></span>
-        <button class="btn" id="copy-all">copy all</button>
-      </div>
-      ${entries.length ? entries.map(([k, v]) => `
-        <details class="cm-key" ${entries.length < 4 ? 'open' : ''}>
-          <summary>${esc(k)} <span class="muted">(${v.length} chars)</span></summary>
-          <pre class="code" style="padding:8px;background:#0d1116">${esc(v)}</pre>
-        </details>`).join('') : '<div class="empty">no data</div>'}`;
-    const all = $('#copy-all');
-    if (all) all.onclick = () => copy(entries.map(([k, v]) => `# ${k}\n${v}`).join('\n\n'), sel.name);
+    renderConfigMapView(sel, obj);
   } catch (err) {
+    if (drawerMoved(sel, 'data')) return;
     body.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
   }
 }
@@ -864,6 +985,7 @@ function invalidateObject(sel) {
 }
 
 function renderConfigMapView(sel, obj) {
+  state.editorDirty = null;
   const entries = Object.entries(obj.data || {});
   const rv = obj.metadata?.resourceVersion || '';
   const why = obj.immutable ? 'immutable configmap' : !state.writes ? 'read-only mode: restart with PODBEAT_ALLOW_WRITES=1' : 'edit keys';
@@ -879,20 +1001,30 @@ function renderConfigMapView(sel, obj) {
     ${entries.length ? entries.map(([k, v]) => `
       <details class="cm-key" ${entries.length < 4 ? 'open' : ''}>
         <summary>${esc(k)} <span class="muted">(${v.length} chars)</span></summary>
-        <pre class="code" style="padding:8px;background:#0d1116">${esc(v)}</pre>
+        <pre class="code">${esc(v)}</pre>
       </details>`).join('') : '<div class="empty">no data — use edit to add keys</div>'}`;
   $('#copy-all').onclick = () => copy(entries.map(([k, v]) => `# ${k}\n${v}`).join('\n\n'), sel.name);
   $('#cm-edit').onclick = () => renderConfigMapEditor(sel, obj, rv);
 }
 
+// A textarea turns \r\n into \n. Give untouched values back byte for byte, and keep
+// the file's own line endings on edited ones, so saving only changes what was typed.
+function restoreNewlines(edited, original) {
+  if (original == null || !original.includes('\r\n')) return edited;
+  if (original.replace(/\r\n/g, '\n') === edited) return original;
+  return edited.replace(/\n/g, '\r\n');
+}
+
 function cmRow(key, value) {
+  // the parser drops one newline right after <textarea>, so the template adds its own
   return `
     <div class="cm-row">
       <div class="cm-row-head">
         <input class="cm-key" value="${esc(key)}" placeholder="key" spellcheck="false" autocomplete="off">
         <button class="btn ghost cm-del" title="remove key">✕</button>
       </div>
-      <textarea class="cm-val" spellcheck="false" rows="${Math.min(14, Math.max(4, (value.match(/\n/g) || []).length + 2))}">${esc(value)}</textarea>
+      <textarea class="cm-val" spellcheck="false" rows="${Math.min(14, Math.max(4, (value.match(/\n/g) || []).length + 2))}">
+${esc(value)}</textarea>
     </div>`;
 }
 
@@ -908,40 +1040,43 @@ function renderConfigMapEditor(sel, obj, rv) {
       <button class="btn warn" id="cm-save">save</button>
     </div>
     <div id="cm-rows">${entries.map(([k, v]) => cmRow(k, v)).join('')}</div>
-    <div class="muted" style="margin-top:10px;line-height:1.6">
+    <div class="muted note">
       keys: letters, digits, <code>-</code>, <code>_</code>, <code>.</code> · empty value deletes nothing, remove the key instead<br>
       mounted files pick this up in ~1 minute · env vars need a pod restart
     </div>`;
 
   const rows = () => $$('#cm-rows .cm-row');
+  const original = obj.data || {};
+  const snapshot = () => JSON.stringify(rows().map(row =>
+    [row.querySelector('.cm-key').value, row.querySelector('.cm-val').value]));
   const wire = (row) => {
     row.querySelector('.cm-del').onclick = () => row.remove();
   };
   rows().forEach(wire);
+  const opened = snapshot();
+  state.editorDirty = () => snapshot() !== opened;
   $('#cm-add').onclick = () => {
     $('#cm-rows').insertAdjacentHTML('beforeend', cmRow('', ''));
     const last = rows()[rows().length - 1];
     wire(last);
     last.querySelector('.cm-key').focus();
   };
-  $('#cm-cancel').onclick = () => renderConfigMapView(sel, obj);
+  $('#cm-cancel').onclick = async () => { if (await leaveEditor()) renderConfigMapView(sel, obj); };
   $('#cm-save').onclick = async () => {
     const data = {};
     const problems = [];
     for (const row of rows()) {
       const key = row.querySelector('.cm-key').value.trim();
-      const value = row.querySelector('.cm-val').value;
       if (!key) { problems.push('a key is empty'); continue; }
       if (!/^[-._a-zA-Z0-9]+$/.test(key)) { problems.push(`invalid key "${key}"`); continue; }
       if (Object.prototype.hasOwnProperty.call(data, key)) { problems.push(`duplicate key "${key}"`); continue; }
-      data[key] = value;
+      data[key] = restoreNewlines(row.querySelector('.cm-val').value, original[key]);
     }
     if (problems.length) {
       return toast(`<div class="t-pod">not saved</div><div class="t-meta">${esc(problems.join(' · '))}</div>`);
     }
-    const before = obj.data || {};
-    const changed = Object.keys(data).filter(k => before[k] !== data[k]);
-    const removed = Object.keys(before).filter(k => !(k in data));
+    const changed = Object.keys(data).filter(k => original[k] !== data[k]);
+    const removed = Object.keys(original).filter(k => !(k in data));
     if (!changed.length && !removed.length) {
       return toast('<div class="t-pod">no changes</div>', { info: true });
     }
@@ -963,6 +1098,7 @@ function renderConfigMapEditor(sel, obj, rv) {
           data, resourceVersion: rv,
         }),
       });
+      state.editorDirty = null;
       invalidateObject(sel);
       toast(`<div class="t-pod">saved ${esc(sel.name)}</div><div class="t-meta">${res.changed.length} changed · ${res.removed.length} removed · ${res.keys} keys</div>`, { info: true });
       await mountData(sel);
@@ -970,8 +1106,7 @@ function renderConfigMapEditor(sel, obj, rv) {
     } catch (err) {
       toast(`<div class="t-pod">save failed</div><div class="t-meta">${esc(err.message)}</div>`);
       if (/changed since/i.test(err.message)) {
-        invalidateObject(sel);
-        await mountData(sel);
+        invalidateObject(sel);  // the edits stay on screen to copy; reopening reads the new version
       }
     }
   };
@@ -985,6 +1120,7 @@ async function mountText(sel, kind) {
   const key = objectCacheKey(kind, sel);
   try {
     const text = await cachedGet(key, () => api(`/api/${kind}?${objectQuery(sel)}`));
+    if (drawerMoved(sel, kind)) return;
     body.innerHTML = `
       <div class="toolbar">
         <span class="muted">${esc(kind)} · ${text.split('\n').length} lines</span>
@@ -994,6 +1130,7 @@ async function mountText(sel, kind) {
       <pre class="code">${esc(text)}</pre>`;
     $('#copy-text').onclick = () => copy(text, kind);
   } catch (err) {
+    if (drawerMoved(sel, kind)) return;
     body.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
   }
 }
@@ -1004,8 +1141,9 @@ async function mountPodRestarts(sel) {
   const body = $('#d-body');
   body.innerHTML = '<div class="empty">loading…</div>';
   try {
-    const data = await api('/api/restarts?after=0&limit=500');
-    const events = data.events.filter(e => e.pod === sel.name && e.ns === sel.ns).reverse();
+    const data = await api(restartsQuery(sel.ns));
+    if (drawerMoved(sel, 'restarts')) return;
+    const events = data.events.filter(e => e.pod === sel.name).reverse();
     if (!events.length) {
       body.innerHTML = `<div class="empty">no restarts recorded for this pod<br>
         <span class="muted">podbeat records every restart it sees while running, plus the watcher in ${esc(state.watch.join(', ') || 'no namespaces')}</span></div>`;
@@ -1020,8 +1158,9 @@ async function mountPodRestarts(sel) {
         <td class="num mono">${fmtDur(e.ranForSec)}</td>
         <td class="num mono">+${e.delta} → ${e.total}</td>
       </tr>`).join('')}</tbody></table>
-      <div class="muted" style="margin-top:8px">restart history is podbeat's own record; k8s events are not required.</div>`;
+      <div class="muted note">restart history is podbeat's own record; k8s events are not required.</div>`;
   } catch (err) {
+    if (drawerMoved(sel, 'restarts')) return;
     body.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
   }
 }
@@ -1031,12 +1170,14 @@ async function mountPodRestarts(sel) {
 function mountLogs(sel) {
   const body = $('#d-body');
   const row = sel.row || {};
-  const containers = (row.containers || []).map(c => c.name);
+  const containers = [...(row.containers || []), ...(row.initContainers || [])].map(c => c.name);
+  const previous = state.logPrevious;
+  state.logPrevious = false;
   body.innerHTML = `
     <div class="toolbar">
       <select id="log-container">${containers.map(c => `<option>${esc(c)}</option>`).join('')}</select>
       <label><input type="checkbox" id="log-follow" checked> follow</label>
-      <label><input type="checkbox" id="log-prev"> previous</label>
+      <label><input type="checkbox" id="log-prev" ${previous ? 'checked' : ''}> previous</label>
       <label><input type="checkbox" id="log-ts"> timestamps</label>
       <select id="log-tail">
         <option>200</option><option selected>500</option><option>2000</option><option>10000</option>
@@ -1055,20 +1196,18 @@ function mountLogs(sel) {
     const status = $('#log-status');
     out.textContent = '';
     status.textContent = 'connecting…';
+    const follow = $('#log-follow').checked && !$('#log-prev').checked;  // a dead container has no new lines
     const params = new URLSearchParams({
       ctx: state.ctx, ns: sel.ns, pod: sel.name,
       container: $('#log-container').value || '',
       tail: $('#log-tail').value,
-      follow: $('#log-follow').checked ? '1' : '0',
+      follow: follow ? '1' : '0',
       previous: $('#log-prev').checked ? '1' : '0',
       timestamps: $('#log-ts').checked ? '1' : '0',
     });
-    fetch('/api/logs?' + params, {
-      signal: controller.signal,
-      headers: { 'X-Podbeat-Token': state.token },
-    }).then(async res => {
-      if (!res.ok) { out.textContent = await res.text(); status.textContent = ''; return; }
-      status.innerHTML = $('#log-follow').checked ? '<span class="live-dot"></span>LIVE' : 'loaded';
+    authFetch('/api/logs?' + params, { signal: controller.signal }).then(async res => {
+      if (!res.ok) { out.textContent = (await res.json()).error; status.textContent = ''; return; }
+      status.innerHTML = follow ? '<span class="live-dot"></span>LIVE' : 'loaded';
       const reader = res.body.getReader();
       const dec = new TextDecoder();
       for (;;) {
@@ -1082,13 +1221,13 @@ function mountLogs(sel) {
         }
         if (stick) out.scrollTop = out.scrollHeight;
       }
-      status.textContent = 'stream ended';
+      status.textContent = follow ? 'stream ended' : 'loaded';
     }).catch(err => {
       if (err.name !== 'AbortError') { out.textContent += '\n' + err.message; status.textContent = 'error'; }
     });
   };
   $('#log-reload').onclick = start;
-  $('#log-container').onchange = start;
+  for (const id of ['#log-container', '#log-follow', '#log-prev', '#log-ts', '#log-tail']) $(id).onchange = start;
   start();
 }
 
@@ -1097,7 +1236,7 @@ function mountLogs(sel) {
 function mountActions(sel) {
   const body = $('#d-body');
   const ro = state.writes ? '' : 'disabled';
-  const roNote = state.writes ? '' : '<div class="muted" style="margin-bottom:10px">read-only mode. restart with <code>PODBEAT_ALLOW_WRITES=1</code> to unlock writes.</div>';
+  const roNote = state.writes ? '' : '<div class="muted note">read-only mode. restart with <code>PODBEAT_ALLOW_WRITES=1</code> to unlock writes.</div>';
 
   if (sel.kind === 'pods') {
     body.innerHTML = `
@@ -1106,19 +1245,19 @@ function mountActions(sel) {
         <button class="btn bad" ${ro} data-act="delete-pod">delete pod</button>
         <span class="muted">the ReplicaSet will recreate it</span>
       </div>
-      <h4 style="margin:18px 0 6px;font-size:11px;color:var(--dim);text-transform:uppercase">port forward</h4>
+      <h4 class="section">port forward</h4>
       <div class="toolbar">
         <input id="pf-ports" type="text" placeholder="8080:80" size="12" ${ro}>
         <button class="btn" ${ro} data-act="pf-start">start</button>
         <span class="muted">then localhost:8080</span>
       </div>
-      <h4 style="margin:18px 0 6px;font-size:11px;color:var(--dim);text-transform:uppercase">exec</h4>
+      <h4 class="section">exec</h4>
       <div class="toolbar">
         <select id="exec-container">${(sel.row?.containers || []).map(c => `<option>${esc(c.name)}</option>`).join('')}</select>
         <input id="exec-cmd" type="text" placeholder="ls -la /app" size="30" ${ro}>
         <button class="btn" ${ro} data-act="exec">run</button>
       </div>
-      <pre class="code" id="exec-out" style="margin-top:8px"></pre>`;
+      <pre class="code" id="exec-out"></pre>`;
     return;
   }
 
@@ -1129,7 +1268,7 @@ function mountActions(sel) {
       <button class="btn warn" ${ro} data-act="rollout-restart" data-kind="${kindArg}">rollout restart</button>
       <span class="muted">rolling restart, zero-downtime</span>
     </div>
-    <h4 style="margin:18px 0 6px;font-size:11px;color:var(--dim);text-transform:uppercase">scale</h4>
+    <h4 class="section">scale</h4>
     <div class="toolbar">
       <input id="scale-replicas" type="text" size="4" value="${sel.row?.desired ?? ''}" ${ro}>
       <button class="btn" ${ro} data-act="scale" data-kind="${kindArg}">apply</button>
@@ -1164,10 +1303,8 @@ $('#d-body').addEventListener('click', async (e) => {
     return copy(cmd, 'kubectl describe');
   }
   if (act === 'prev-logs') {
-    state.drawerTab = 'logs';
-    renderDrawer();
-    setTimeout(() => { const p = $('#log-prev'); if (p) { p.checked = true; $('#log-reload').click(); } }, 60);
-    return;
+    state.logPrevious = true;
+    return switchDrawerTab('logs');
   }
   if (act === 'delete-pod') {
     if (!await uiConfirm(`Delete pod ${sel.name}?`, 'Its ReplicaSet (or StatefulSet) will recreate it. Traffic goes to the other replicas meanwhile.')) return;
@@ -1213,20 +1350,20 @@ $('#d-body').addEventListener('click', async (e) => {
           container: $('#exec-container').value, cmd,
         }),
       });
-      out.textContent = '$ ' + cmd + '\n' + (res.output || '(no output)');
+      out.textContent = '$ ' + cmd + '\n' + (res.output || '(no output)') + (res.exitCode ? `\n[exit ${res.exitCode}]` : '');
     } catch (err) {
       out.textContent = '$ ' + cmd + '\n' + err.message;
     }
   }
 });
 
-$('#d-close').onclick = closeDrawer;
+$('#d-close').onclick = dismissDrawer;
 $('#d-collapse').onclick = () => setDrawerCollapsed(true);
 $('#d-expand').onclick = () => setDrawerCollapsed(false);
 
 /* ---------- header wiring ---------- */
 
-$('#search').oninput = (e) => { state.q = e.target.value.trim(); state.selIdx = -1; render(); };
+$('#search').oninput = (e) => { state.q = e.target.value.trim(); clearSelection(); render(); };
 $('#refresh').onclick = () => { state.detail = {}; refresh(); };
 $('#tabs').addEventListener('click', (e) => {
   const b = e.target.closest('button[data-tab]');
@@ -1235,10 +1372,12 @@ $('#tabs').addEventListener('click', (e) => {
 $('#fwdbar').addEventListener('click', async (e) => {
   const b = e.target.closest('[data-fwd]');
   if (!b) return;
-  await api('/api/forwards/stop', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ id: Number(b.dataset.fwd) }),
-  });
+  try {
+    await api('/api/forwards/stop', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: Number(b.dataset.fwd) }),
+    });
+  } catch (err) { banner(err.message); }
   loadForwards();
 });
 
@@ -1246,19 +1385,8 @@ $('#fwdbar').addEventListener('click', async (e) => {
 
 function moveSel(delta) {
   if (!state.rows.length) return;
-  state.selIdx = Math.max(0, Math.min(state.rows.length - 1, state.selIdx + delta));
-  $$('#view tbody tr').forEach(tr => tr.classList.toggle('sel', Number(tr.dataset.idx) === state.selIdx));
-  const el = $(`#view tbody tr[data-idx="${state.selIdx}"]`);
-  if (el) el.scrollIntoView({ block: 'nearest' });
-}
-
-function openSelected() {
-  const row = state.rows[state.selIdx];
-  if (!row) return;
-  if (state.tab === 'pods') return openPod(row);
-  if (state.tab === 'restarts') { openPodByName(row.ns, row.pod); return; }
-  if (state.tab === 'nodes') return openPodByName(state.ns, row.name);
-  openObject(state.tab, row.name, row);
+  selectRow(Math.max(0, Math.min(state.rows.length - 1, state.selIdx + delta)));
+  $(`#view tbody tr[data-idx="${state.selIdx}"]`)?.scrollIntoView({ block: 'nearest' });
 }
 
 document.addEventListener('keydown', (e) => {
@@ -1269,21 +1397,26 @@ document.addEventListener('keydown', (e) => {
   }
   const typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName);
   if (e.key === 'Escape') {
-    if (state.selected) closeDrawer();
+    if (state.selected) dismissDrawer();
     else if (state.q) { $('#search').value = ''; state.q = ''; render(); }
     if (typing) document.activeElement.blur();
     return;
   }
-  if (typing) return;
+  // ctrl+c copies a log line, ctrl+r reloads: the single-letter keys are ours only alone
+  if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.key === '/') { e.preventDefault(); $('#search').focus(); $('#search').select(); return; }
   if (e.key === 'r') { state.detail = {}; refresh(); return; }
   if (e.key === 'j') { e.preventDefault(); moveSel(1); return; }
   if (e.key === 'k') { e.preventDefault(); moveSel(-1); return; }
-  if (e.key === 'Enter') { openSelected(); return; }
-  if (e.key === 'g' || e.key === 'l') { if (state.selected) { state.drawerTab = 'logs'; renderDrawer(); } return; }
+  if (e.key === 'Enter') {
+    // enter on a focused button or summary is that control's own click
+    if (!['BUTTON', 'SUMMARY'].includes(document.activeElement?.tagName)) openRow(state.rows[state.selIdx]);
+    return;
+  }
+  if (e.key === 'g' || e.key === 'l') { if (state.selected?.kind === 'pods') switchDrawerTab('logs'); return; }
   if (e.key === 'c') { toggleDrawerCollapsed(); return; }
-  if (e.key === 'y' && state.selected) { state.drawerTab = 'yaml'; renderDrawer(); return; }
-  if (e.key === 'd' && state.selected) { state.drawerTab = 'describe'; renderDrawer(); return; }
+  if (e.key === 'y') { switchDrawerTab('yaml'); return; }
+  if (e.key === 'd') { switchDrawerTab('describe'); return; }
   const n = Number(e.key);
   if (n >= 1 && n <= TAB_ORDER.length) switchTab(TAB_ORDER[n - 1]);
 });
@@ -1291,61 +1424,62 @@ document.addEventListener('keydown', (e) => {
 /* ---------- polling ---------- */
 
 async function tick() {
-  state.tick++;
+  if (state.ticking) return;  // a slow cluster must not pile up overlapping polls
+  state.ticking = true;
   try {
-    await pollRestarts();
-  } catch (e) { /* server hiccup */ }
+    await poll();
+  } catch (err) {
+    banner(err.message);
+  } finally {
+    state.ticking = false;
+  }
+}
+
+async function poll() {
+  state.tick++;
+  if (!state.connected) return connect();
+  await pollRestarts();
   if (document.hidden) return;
 
-  // self-heal: a dead context or a restarted backend must not leave the UI stuck
-  if (state.stuck) {
-    try {
-      if (!$('#ns').options.length || $('#ns').value === 'unavailable') await loadNamespaces();
-      await refresh(); // clears state.stuck when it succeeds
-    } catch (e) { /* still broken, keep trying quietly */ }
-    return;
-  }
-
-  if (state.tab === 'pods' || state.tab === 'restarts') {
-    try { await loadPods(); } catch (e) { banner(e.message); }
-  }
-  if (state.tab === 'nodes' && state.tick % 2 === 0) render();
-  if (state.tab === 'events' && state.tick % 3 === 0) render();
-  if (state.tab === 'restarts' && state.tick % 3 === 0) render();
+  if (state.tab === 'pods' || state.tab === 'restarts') await loadPods();
+  const everyTicks = { pods: 1, nodes: 2, events: 3, restarts: 1 }[state.tab];
+  if (everyTicks && state.tick % everyTicks === 0 && !selectingText()) await render();
   if (state.tick % 2 === 0) loadForwards();
   $('#clock').textContent = new Date().toLocaleTimeString();
 }
 
 /* ---------- boot ---------- */
 
-async function boot() {
-  $('#view').innerHTML = skeletonTable();
-  try {
-    const health = await api('/api/health');
-    state.writes = health.writes;
-    state.watch = health.watch;
-    state.prodPattern = health.prodPattern;
-    state.token = health.token;
-    const pill = $('#writes');
-    pill.textContent = health.writes ? 'write mode' : 'read-only';
-    pill.className = 'pill ' + (health.writes ? 'rw' : 'ro');
-    pill.title = health.writes
-      ? 'delete / restart / scale / exec are enabled'
-      : 'view only. restart podbeat with PODBEAT_ALLOW_WRITES=1 to unlock';
+function showWriteMode() {
+  const pill = $('#writes');
+  pill.textContent = state.writes ? 'write mode' : 'read-only';
+  pill.className = 'pill ' + (state.writes ? 'rw' : 'ro');
+  pill.title = state.writes
+    ? 'delete / restart / scale / exec are enabled'
+    : 'view only. restart podbeat with PODBEAT_ALLOW_WRITES=1 to unlock';
+  $('#hint').textContent = `watching ${state.watch.join(', ')} for restarts`;
+}
 
+// Everything the UI needs before it can poll. tick() calls it again until it works,
+// so an expired login or a dead VPN at launch heals without a reload.
+async function connect() {
+  const ctx = state.ctx;
+  try {
+    await loadHealth();
+    showWriteMode();
     await loadContexts();
     await loadNamespaces();
-    await pollRestarts();
-    await loadForwards();
-    await refresh();
-    await pollRestarts(true); // swallow the initial history, don't toast 90 pods
-    setInterval(tick, 5000);
-    $('#hint').textContent = `watching ${(health.watch || []).join(', ')} for restarts`;
+    state.connected = true;
+    await refresh();  // sets connected back to false if the cluster stopped answering
+    await pollRestarts(true);  // swallow the existing history, don't toast 90 pods
   } catch (err) {
-    banner(err.message);
-    $('#view').innerHTML = `<div class="empty">${esc(err.message)}</div>`;
-    state.stuck = true;
+    if (ctx && ctx !== state.ctx) return;  // the user already moved to another context
+    state.connected = false;
+    banner(`${err.message} Retrying…`);
+    if (!state.pods.length) $('#view').innerHTML = `<div class="empty">${esc(err.message)}</div>`;
   }
 }
 
-boot();
+$('#view').innerHTML = skeletonTable();
+tick();
+setInterval(tick, 5000);
