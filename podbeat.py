@@ -499,7 +499,6 @@ def container_info(cs: dict, spec_c: dict) -> dict:
         "cpuLim": parse_quantity(lim.get("cpu")),
         "memReq": parse_quantity(req.get("memory")),
         "memLim": parse_quantity(lim.get("memory")),
-        "ready": bool(cs.get("ready")),
     }
 
 
@@ -517,7 +516,7 @@ def uptime_seconds(containers: list[dict]) -> int:
     return age_seconds(min(started))
 
 
-def pod_rows(ctx: str, ns: str, metrics: dict) -> list[dict]:
+def pod_rows(ctx: str, ns: str) -> list[dict]:
     raw = kubectl_json(["get", "pods"], ctx=ctx, ns=ns)
     rows = []
     for pod in raw.get("items", []):
@@ -535,20 +534,16 @@ def pod_rows(ctx: str, ns: str, metrics: dict) -> list[dict]:
         restarts = sum(c["restarts"] for c in containers)
         last_restart_at = max((c["lastFinishedAt"] for c in containers if c["lastFinishedAt"]), default="")
         last_reason = next((c["lastReason"] for c in containers if c["lastReason"]), "")
-        cpu, mem = metrics.get(meta["name"], (0.0, 0.0))
         rows.append({
             "ns": ns,
             "name": meta["name"],
             "node": spec.get("nodeName") or "",
-            "phase": status.get("phase") or "",
             "status": human,
             "ready": ready,
             "readyText": f"{ready_n}/{total_n or len(containers)}",
             "restarts": restarts,
             "ageSec": age_seconds(meta.get("creationTimestamp")),
             "upSec": uptime_seconds(containers),
-            "nodeAgeSec": 0,
-            "lastRestartAt": last_restart_at,
             "lastRestartAgoSec": age_seconds(last_restart_at) if last_restart_at else 0,
             "lastReason": last_reason,
             "owner": owner_of(meta),
@@ -556,10 +551,6 @@ def pod_rows(ctx: str, ns: str, metrics: dict) -> list[dict]:
             "podIP": status.get("podIP") or "",
             "images": [c["image"] for c in containers],
             "containers": containers,
-            "cpu": cpu,
-            "mem": mem,
-            "cpuText": fmt_cpu(cpu),
-            "memText": fmt_mem(mem),
         })
     return rows
 
@@ -617,7 +608,6 @@ def node_rows(ctx: str, pods: list[dict]) -> tuple[list[dict], str]:
             "nodegroup": labels.get("eks.amazonaws.com/nodegroup") or "",
             "capacityType": labels.get("eks.amazonaws.com/capacityType") or "",
             "zone": labels.get("topology.kubernetes.io/zone") or "",
-            "arch": labels.get("kubernetes.io/arch") or "",
             "pods": counts.get(name, 0),
             "restarts": restarts.get(name, 0),
             "cpu": cpu,
@@ -631,7 +621,7 @@ def node_rows(ctx: str, pods: list[dict]) -> tuple[list[dict], str]:
         if n and n not in known:
             rows.append({
                 "name": n, "short": n.split(".")[0], "instanceType": "", "nodegroup": "",
-                "capacityType": "", "zone": "", "arch": "", "pods": counts[n],
+                "capacityType": "", "zone": "", "pods": counts[n],
                 "restarts": restarts.get(n, 0), "cpu": 0.0, "mem": 0.0,
                 "cpuText": "-", "memText": "-",
             })
@@ -670,7 +660,6 @@ def generic_rows(kind: str, ctx: str, ns: str) -> list[dict]:
                 "healthy": ready == desired and desired > 0,
                 "images": images,
                 "strategy": (spec.get("strategy") or {}).get("type") or (spec.get("updateStrategy") or {}).get("type") or "",
-                "updated": status.get("updatedReplicas") or 0,
             })
         elif kind == "services":
             spec = obj.get("spec") or {}
@@ -698,6 +687,8 @@ def generic_rows(kind: str, ctx: str, ns: str) -> list[dict]:
             })
         elif kind == "events":
             involved = obj.get("involvedObject") or {}
+            seen_at = (obj.get("lastTimestamp") or obj.get("eventTime")
+                       or (obj.get("metadata") or {}).get("creationTimestamp") or "")
             row.update({
                 "reason": obj.get("reason") or "",
                 "message": obj.get("message") or "",
@@ -705,12 +696,7 @@ def generic_rows(kind: str, ctx: str, ns: str) -> list[dict]:
                 "count": obj.get("count") or 1,
                 "objectKind": involved.get("kind") or "",
                 "objectName": involved.get("name") or "",
-                "lastSeen": obj.get("lastTimestamp") or obj.get("eventTime") or
-                            (obj.get("metadata") or {}).get("creationTimestamp") or "",
-                "lastSeenAgoSec": age_seconds(
-                    obj.get("lastTimestamp") or obj.get("eventTime") or
-                    (obj.get("metadata") or {}).get("creationTimestamp")
-                ),
+                "lastSeenAgoSec": age_seconds(seen_at),
                 "source": (obj.get("source") or {}).get("component") or "",
             })
         elif kind == "jobs":
@@ -783,16 +769,15 @@ class PortForwards:
             pid = self._next
             self._next += 1
             item = {"id": pid, "ctx": ctx, "ns": ns, "pod": pod, "ports": ports,
-                    "proc": proc, "started": int(time.time()), "output": []}
+                    "proc": proc, "started": int(time.time())}
             self._items[pid] = item
-        threading.Thread(target=self._drain, args=(item,), daemon=True).start()
+        threading.Thread(target=self._drain, args=(proc,), daemon=True).start()
         return {"id": pid, "pod": pod, "ports": ports, "local": ports.split(":")[0]}
 
-    def _drain(self, item: dict):
-        assert item["proc"].stdout is not None
-        for line in item["proc"].stdout:
-            item["output"].append(line.rstrip())
-            del item["output"][:-20]
+    def _drain(self, proc: subprocess.Popen) -> None:
+        """Read kubectl's output to EOF so a full pipe never stalls the forward."""
+        assert proc.stdout is not None
+        proc.stdout.read()
 
     def list(self) -> list[dict]:
         out = []
@@ -851,7 +836,7 @@ def background_watcher():
     while True:
         for ns in WATCH_NAMESPACES:
             try:
-                pods = pod_rows(ctx, ns, {})
+                pods = pod_rows(ctx, ns)
                 RESTARTS.detect(ctx, ns, pods)
             except KubeError as exc:
                 log(f"watcher {ns}: {exc.message}")
@@ -918,7 +903,12 @@ class Handler(BaseHTTPRequestHandler):
     def _fail(self, exc: KubeError):
         self._json({"error": exc.message}, exc.status)
 
-    def _q(self):
+    def _internal_error(self, path: str, exc: Exception):
+        """Last resort: log the cause, never leak internals to the client."""
+        log(f"error on {path}: {type(exc).__name__}: {exc}")
+        return self._json({"error": "internal error (see server log)"}, 500)
+
+    def query(self):
         return {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
 
     # -- routing ------------------------------------------------------------
@@ -944,19 +934,19 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/contexts":
                 return self._json(self.contexts())
             if path == "/api/namespaces":
-                ctx = valid_context(self._q().get("ctx") or current_context())
+                ctx = valid_context(self.query().get("ctx") or current_context())
                 return self._json(self.namespaces(ctx))
             if path == "/api/pods":
-                return self._json(self.pods(self._q()))
+                return self._json(self.pods(self.query()))
             if path == "/api/nodes":
-                q = self._q()
+                q = self.query()
                 ctx = valid_context(q.get("ctx") or current_context())
                 ns = valid_namespace(q.get("ns") or "default")
                 pods = self.pods({"ctx": ctx, "ns": ns}).get("pods", [])
                 rows, note = node_rows(ctx, pods)
                 return self._json({"nodes": rows, "note": note, "ts": int(time.time())})
             if path == "/api/resources":
-                q = self._q()
+                q = self.query()
                 kind = q.get("kind", "")
                 if kind not in KINDS:
                     return self._json({"error": f"unsupported kind: {kind}"}, 400)
@@ -965,19 +955,19 @@ class Handler(BaseHTTPRequestHandler):
                 rows = generic_rows(kind, ctx, ns)
                 return self._json({"kind": kind, "rows": rows, "ts": int(time.time())})
             if path == "/api/object":
-                return self._json(self.object_detail(self._q()))
+                return self._json(self.object_detail(self.query()))
             if path == "/api/secret":
-                return self._json(self.secret(self._q()))
+                return self._json(self.secret(self.query()))
             if path == "/api/yaml":
-                q = self._q()
+                q = self.query()
                 return self._text(self.raw_object(q, "-o", "yaml"))
             if path == "/api/describe":
-                q = self._q()
+                q = self.query()
                 return self._text(self.describe(q))
             if path == "/api/logs":
-                return self.stream_logs(self._q())
+                return self.stream_logs(self.query())
             if path == "/api/restarts":
-                q = self._q()
+                q = self.query()
                 after = clamp_int(q.get("after", 0), 0, 10**9)
                 limit = clamp_int(q.get("limit", 200), 1, 2000)
                 return self._json({
@@ -992,9 +982,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._fail(exc)
         except BrokenPipeError:
             return
-        except Exception as exc:  # noqa: BLE001 - surface, never crash the server
-            log(f"error on {path}: {type(exc).__name__}: {exc}")
-            return self._json({"error": "internal error (see server log)"}, 500)
+        except Exception as exc:  # noqa: BLE001 - a page request must never kill the server
+            return self._internal_error(path, exc)
 
     def do_POST(self):
         path = urlparse(self.path).path
@@ -1028,9 +1017,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._fail(exc)
         except KeyError as exc:
             return self._json({"error": f"missing field: {exc}"}, 400)
-        except Exception as exc:  # noqa: BLE001
-            log(f"error on {path}: {type(exc).__name__}: {exc}")
-            return self._json({"error": "internal error (see server log)"}, 500)
+        except Exception as exc:  # noqa: BLE001 - an action request must never kill the server
+            return self._internal_error(path, exc)
 
     # -- handlers -----------------------------------------------------------
     def _serve_file(self, name: str, ctype: str | None = None):
@@ -1042,6 +1030,7 @@ class Handler(BaseHTTPRequestHandler):
                 ".js": "application/javascript; charset=utf-8",
                 ".css": "text/css; charset=utf-8",
                 ".html": "text/html; charset=utf-8",
+                ".svg": "image/svg+xml",
             }.get(target.suffix, "application/octet-stream")
         body = target.read_bytes()
         self.send_response(200)
@@ -1085,19 +1074,17 @@ class Handler(BaseHTTPRequestHandler):
         # pods + metrics are independent kubectl calls; run them together
         with ThreadPoolExecutor(max_workers=2) as pool:
             metrics_future = pool.submit(pod_metrics, ctx, ns)
-            rows = pod_rows(ctx, ns, {})
+            rows = pod_rows(ctx, ns)
             metrics = metrics_future.result()
         for row in rows:
             cpu, mem = metrics.get(row["name"], (0.0, 0.0))
             row.update({"cpu": cpu, "mem": mem, "cpuText": fmt_cpu(cpu), "memText": fmt_mem(mem)})
         RESTARTS.detect(ctx, ns, rows)
-        latest = RESTARTS.latest_seq()
         return {
             "pods": rows,
             "ts": int(time.time()),
             "ctx": ctx,
             "ns": ns,
-            "latestRestart": latest,
             "summary": {
                 "total": len(rows),
                 "ready": sum(1 for p in rows if p["ready"]),
@@ -1123,7 +1110,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def secret(self, q: dict):
         ctx, kind, name, ns = self._resolve({**q, "kind": "secrets"})
-        raw = kubectl_json(["get", "secrets", name], ctx=ctx, ns=ns)
+        raw = kubectl_json(["get", KINDS[kind], name], ctx=ctx, ns=ns)
         decoded = {}
         for key, value in (raw.get("data") or {}).items():
             try:
@@ -1150,8 +1137,6 @@ class Handler(BaseHTTPRequestHandler):
         follow = q.get("follow") == "1"
         previous = q.get("previous") == "1"
         timestamps = q.get("timestamps") == "1"
-        if not pod:
-            return self._json({"error": "missing pod"}, 400)
         cmd = [KUBECTL, "--context", ctx, "-n", ns, "logs", pod, f"--tail={tail}",
                f"--timestamps={'true' if timestamps else 'false'}"]
         if container:
@@ -1181,7 +1166,7 @@ class Handler(BaseHTTPRequestHandler):
             proc.wait()
         except (BrokenPipeError, ConnectionResetError):
             pass
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - report the broken stream inline, keep the response alive
             try:
                 chunk(f"\n[podbeat] stream error: {exc}\n".encode())
             except OSError:
@@ -1259,8 +1244,6 @@ class Handler(BaseHTTPRequestHandler):
         name = valid_name(body.get("name") or "", "configmap name")
         data = body.get("data")
         expected_rv = body.get("resourceVersion") or ""
-        if not name:
-            raise KubeError("missing configmap name", 400)
         if not isinstance(data, dict):
             raise KubeError("data must be an object of key -> string", 400)
 
@@ -1321,7 +1304,7 @@ def migrate_state() -> None:
 
 
 def main():
-    global PORT
+    global PORT, ALLOWED_HOSTS
     args = sys.argv[1:]
     if args and args[0] in ("--version", "-v"):
         print(f"podbeat {VERSION}")
@@ -1332,7 +1315,7 @@ def main():
     if args and args[0].isdigit():
         PORT = int(args[0])
         # the port is part of the allowed Host list, rebuild it
-        globals()["ALLOWED_HOSTS"] = {
+        ALLOWED_HOSTS = {
             f"127.0.0.1:{PORT}", f"localhost:{PORT}", "127.0.0.1", "localhost",
         }
 

@@ -102,7 +102,6 @@ body {
 
 .beat.live path { stroke: var(--pulse); animation: trace 1.6s linear infinite; }
 .beat.warn path { stroke: var(--warn); }
-.beat.bad path { stroke: var(--bad); }
 .beat.flat path { stroke: var(--line-strong); }
 
 @keyframes trace {
@@ -358,7 +357,6 @@ td.wrap { white-space: normal; max-width: 720px; }
 
 /* status colours — semantic, slightly desaturated for the dark ground */
 .s-running { color: var(--ok); }
-.s-pending { color: var(--warn); }
 .s-done { color: var(--ink-dim); }
 .s-bad { color: var(--bad); font-weight: 600; }
 .s-warn { color: var(--warn); font-weight: 600; }

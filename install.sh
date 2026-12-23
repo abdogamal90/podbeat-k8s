@@ -70,7 +70,7 @@ case ":$PATH:" in
      echo "  export PATH=\"$BIN:\$PATH\"" ;;
 esac
 
-if ! "$DIR/podbeat-app.py" --check 2>&1 | grep -q '^backend     gtk'; then
+if ! "$DIR/podbeat-app.py" --check 2>&1 | grep -Eq '^backend +(adw|gtk4)$'; then
   echo
   echo "warning: no WebKitGTK window available - podbeat will open a Chrome app window."
   echo "install the native window with:"

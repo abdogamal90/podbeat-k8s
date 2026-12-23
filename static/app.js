@@ -14,19 +14,23 @@ const state = {
   q: '',
   filter: 'all',
   pods: [],
+  summary: { total: 0, ready: 0, problems: 0, restarts: 0, nodes: 0 },
   nodes: [],
   nodeNote: '',
+  watch: [],
   rows: [],          // rows of the active tab
   selIdx: -1,
   selected: null,    // {kind, ns, name, row}
   drawerTab: '',
-  detail: {},        // cache: key -> payload
+  detail: {},        // cache: key -> payload (dropped on refresh)
   writes: false,
-  forwards: [],
   lastRestartSeq: null,
-  restartCount: 0,
   logAbort: null,
-  sort: { pods: { key: 'upSec', dir: 1 }, default: { key: 'name', dir: 1 } },
+  sort: {
+    pods: { key: 'upSec', dir: 1 },
+    restarts: { key: 'ts', dir: -1 },
+    default: { key: 'name', dir: 1 },
+  },
   tick: 0,
   stuck: false,
   token: '',
@@ -104,6 +108,23 @@ async function api(path, opts = {}) {
   const body = type.includes('json') ? await res.json() : await res.text();
   if (!res.ok) throw new Error((body && body.error) || body || res.statusText);
   return body;
+}
+
+// one detail-payload cache for every drawer tab; refresh() clears state.detail
+function objectCacheKey(prefix, sel) {
+  return `${prefix}:${state.ctx}:${sel.kind}:${sel.ns}:${sel.name}`;
+}
+
+function objectQuery(sel) {
+  return `kind=${sel.kind}&ctx=${encodeURIComponent(state.ctx)}`
+    + `&ns=${encodeURIComponent(sel.ns)}&name=${encodeURIComponent(sel.name)}`;
+}
+
+async function cachedGet(key, load) {
+  if (key in state.detail) return state.detail[key];
+  const value = await load();
+  state.detail[key] = value;
+  return value;
 }
 
 function banner(message) {
@@ -245,7 +266,6 @@ async function pollRestarts(silent = false) {
 async function loadForwards() {
   try {
     const data = await api('/api/forwards');
-    state.forwards = data.forwards;
     $('#fwdbar').innerHTML = data.forwards.map(f =>
       `<span class="fwd" title="stop port-forward">${esc(f.ports)} → <b data-fwd="${f.id}">${esc(f.pod.slice(0, 22))}</b></span>`
     ).join('');
@@ -260,8 +280,8 @@ function skeletonTable(cells = 9, rows = 14) {
   return `<table><tbody>${row.repeat(rows)}</tbody></table>`;
 }
 
-function table(columns, rows, opts = {}) {  const sort = opts.sortKey ? state.sort[opts.sortKey] : null;
-  const col = sort && columns.find(c => c.key === sort.key);
+function table(columns, rows, opts = {}) {
+  const sort = opts.sortKey ? state.sort[opts.sortKey] : null;
   const html = [];
   html.push('<table><thead><tr>');
   for (const c of columns) {
@@ -466,7 +486,9 @@ function renderNodes() {
 
 async function renderRestarts() {
   const data = await api('/api/restarts?after=0&limit=500');
-  const events = data.events.slice().reverse().filter(e => !state.ns || e.ns === state.ns || e.ns === '');
+  const mine = data.events.filter(e => !state.ns || e.ns === state.ns || e.ns === '');
+  const s = state.sort.restarts;
+  const events = sortRows(mine, s.key, s.dir);
   state.rows = events;
   const cols = [
     { key: 'ts', label: 'when', cls: 'mono', render: e => {
@@ -476,13 +498,14 @@ async function renderRestarts() {
     { key: 'ns', label: 'ns', cls: 'mono' },
     { key: 'pod', label: 'pod', cls: 'name', render: e => esc(e.pod) + (e.historical ? ' <span class="tag" title="read from the pod\'s last state when podbeat started">prior</span>' : '') },
     { key: 'container', label: 'container', cls: 'mono' },
-    { key: 'reason', label: 'reason', render: e => `<span class="${e.reason === 'Completed' ? 's-done' : 's-bad'}">${esc(e.reason)}</span>` },    { key: 'exitCode', label: 'exit', num: true, render: e => e.exitCode == null ? '-' : esc(e.exitCode) },
+    { key: 'reason', label: 'reason', render: e => `<span class="${e.reason === 'Completed' ? 's-done' : 's-bad'}">${esc(e.reason)}</span>` },
+    { key: 'exitCode', label: 'exit', num: true, render: e => e.exitCode == null ? '-' : esc(e.exitCode) },
     { key: 'ranForSec', label: 'ran for', num: true, render: e => fmtDur(e.ranForSec) },
     { key: 'delta', label: 'restarts', num: true, render: e => `+${e.delta} → ${e.total}` },
   ];
   $('#view').innerHTML = events.length
     ? table(cols, events, { sortKey: 'restarts' })
-    : `<div class="empty">${beatGlyph(false, 'flat')} steady — no restarts recorded<br><span class="muted">watcher is polling namespace(s): ${esc((state.watch || ['default']).join(', '))}</span></div>`;
+    : `<div class="empty">${beatGlyph(false, 'flat')} steady — no restarts recorded<br><span class="muted">watcher is polling namespace(s): ${esc(state.watch.join(', ') || 'none configured')}</span></div>`;
   bindTable(e => {
     state.ns = e.ns;
     $('#ns').value = e.ns;
@@ -551,8 +574,9 @@ const GENERIC = {
 };
 
 async function renderGeneric(kind) {
+  const conf = GENERIC[kind];
+  if (!conf) throw new Error(`this tab has no columns for kind ${kind}`);
   const data = await api(`/api/resources?kind=${kind}&ctx=${encodeURIComponent(state.ctx)}&ns=${encodeURIComponent(state.ns)}`);
-  const conf = GENERIC[kind] || GENERIC.configmaps;
   let rows = data.rows.filter(r => searchMatch(r, conf.fields));
   const s = state.sort[kind] || { key: kind === 'events' ? 'lastSeenAgoSec' : 'name', dir: 1 };
   rows = sortRows(rows, s.key, s.dir);
@@ -598,7 +622,7 @@ async function render() {
 async function refresh() {
   $('#clock').textContent = new Date().toLocaleTimeString();
   try {
-    if (state.tab !== 'nodes') await loadPods().catch(e => { throw e; });
+    if (state.tab !== 'nodes') await loadPods();
     await render();
     state.stuck = false;
   } catch (err) {
@@ -754,10 +778,9 @@ function podOverview(sel) {
 async function mountObjectOverview(sel) {
   const body = $('#d-body');
   body.innerHTML = '<div class="empty">loading…</div>';
-  const key = `obj:${state.ctx}:${sel.kind}:${sel.ns}:${sel.name}`;
+  const key = objectCacheKey('obj', sel);
   try {
-    const data = state.detail[key] || (state.detail[key] = await api(
-      `/api/object?kind=${sel.kind}&ctx=${encodeURIComponent(state.ctx)}&ns=${encodeURIComponent(sel.ns)}&name=${encodeURIComponent(sel.name)}`));
+    const data = await cachedGet(key, () => api(`/api/object?${objectQuery(sel)}`));
     const obj = data.object || {};
     const spec = obj.spec || {};
     const status = obj.status || {};
@@ -809,9 +832,7 @@ async function mountData(sel) {
       };
       return;
     }
-    const key = `obj:${state.ctx}:${sel.kind}:${sel.ns}:${sel.name}`;
-    const data = state.detail[key] || (state.detail[key] = await api(
-      `/api/object?kind=${sel.kind}&ctx=${encodeURIComponent(state.ctx)}&ns=${encodeURIComponent(sel.ns)}&name=${encodeURIComponent(sel.name)}`));
+    const data = await cachedGet(objectCacheKey('obj', sel), () => api(`/api/object?${objectQuery(sel)}`));
     const obj = data.object || {};
     if (sel.kind === 'configmaps') return renderConfigMapView(sel, obj);
     const entries = Object.entries(obj.data || {});
@@ -961,10 +982,9 @@ function renderConfigMapEditor(sel, obj, rv) {
 async function mountText(sel, kind) {
   const body = $('#d-body');
   body.innerHTML = '<div class="empty">loading…</div>';
-  const key = `${kind}:${state.ctx}:${sel.kind}:${sel.ns}:${sel.name}`;
+  const key = objectCacheKey(kind, sel);
   try {
-    const text = state.detail[key] || (state.detail[key] = await api(
-      `/api/${kind}?kind=${sel.kind}&ctx=${encodeURIComponent(state.ctx)}&ns=${encodeURIComponent(sel.ns)}&name=${encodeURIComponent(sel.name)}`));
+    const text = await cachedGet(key, () => api(`/api/${kind}?${objectQuery(sel)}`));
     body.innerHTML = `
       <div class="toolbar">
         <span class="muted">${esc(kind)} · ${text.split('\n').length} lines</span>
@@ -988,7 +1008,7 @@ async function mountPodRestarts(sel) {
     const events = data.events.filter(e => e.pod === sel.name && e.ns === sel.ns).reverse();
     if (!events.length) {
       body.innerHTML = `<div class="empty">no restarts recorded for this pod<br>
-        <span class="muted">podbeat records every restart it sees while running, plus the watcher in ${esc((state.watch || []).join(', '))}</span></div>`;
+        <span class="muted">podbeat records every restart it sees while running, plus the watcher in ${esc(state.watch.join(', ') || 'no namespaces')}</span></div>`;
       return;
     }
     body.innerHTML = `<table><thead><tr><th>when</th><th>container</th><th>reason</th><th class="num">exit</th><th class="num">ran for</th><th class="num">count</th></tr></thead><tbody>
@@ -1143,10 +1163,6 @@ $('#d-body').addEventListener('click', async (e) => {
     const cmd = `kubectl --context ${state.ctx} -n ${sel.ns} describe pod ${sel.name}`;
     return copy(cmd, 'kubectl describe');
   }
-  if (act === 'copy-yaml-cmd') {
-    const cmd = `kubectl --context ${state.ctx} -n ${sel.ns} get ${sel.kind} ${sel.name} -o yaml`;
-    return copy(cmd, 'kubectl get -o yaml');
-  }
   if (act === 'prev-logs') {
     state.drawerTab = 'logs';
     renderDrawer();
@@ -1236,7 +1252,7 @@ function moveSel(delta) {
   if (el) el.scrollIntoView({ block: 'nearest' });
 }
 
-function openSelected(kind) {
+function openSelected() {
   const row = state.rows[state.selIdx];
   if (!row) return;
   if (state.tab === 'pods') return openPod(row);

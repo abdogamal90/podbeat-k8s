@@ -153,6 +153,54 @@ def detect_backend() -> str:
     return "browser"
 
 
+def connect_quit_signals(application) -> None:
+    """Quit through the main loop so the server child is stopped cleanly."""
+    import gi
+    from gi.repository import GLib
+
+    def quit_on_signal(*_args):
+        application.quit()
+        return GLib.SOURCE_REMOVE
+
+    GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGTERM, quit_on_signal)
+    GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGINT, quit_on_signal)
+
+
+def build_key_controller(window, view, application, shortcuts_window=None):
+    """Window keys shared by both shells; the shortcuts chord needs a window to show."""
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import Gdk, Gtk
+
+    def on_key(_controller, keyval, _code, state):
+        ctrl = bool(state & Gdk.ModifierType.CONTROL_MASK)
+        shift = bool(state & Gdk.ModifierType.SHIFT_MASK)
+        if ctrl and keyval in (Gdk.KEY_r, Gdk.KEY_R):
+            view.reload()
+            return True
+        if keyval == Gdk.KEY_F11:
+            window.set_fullscreened(not window.get_fullscreened())
+            return True
+        if ctrl and keyval in (Gdk.KEY_q, Gdk.KEY_Q):
+            application.quit()
+            return True
+        if ctrl and shift and keyval in (Gdk.KEY_I, Gdk.KEY_i):
+            try:
+                view.get_inspector().show()
+            except Exception:
+                pass
+            return True
+        if shortcuts_window is not None and ctrl and shift and keyval in (Gdk.KEY_question, Gdk.KEY_slash):
+            shortcuts_window.present()
+            return True
+        return False
+
+    controller = Gtk.EventControllerKey()
+    controller.connect("key-pressed", on_key)
+    return controller
+
+
 def build_shortcuts_window(window) -> object:
     """GNOME-native shortcut help (Gtk.ShortcutsWindow, Ctrl+Shift+question)."""
     import gi
@@ -205,7 +253,7 @@ def run_adw() -> None:
     gi.require_version("Gtk", "4.0")
     gi.require_version("Adw", "1")
     gi.require_version("WebKit", "6.0")
-    from gi.repository import Adw, Gdk, Gio, GLib, Gtk, WebKit
+    from gi.repository import Adw, Gio, GLib, Gtk, WebKit
 
     GLib.set_prgname("podbeat")
     GLib.set_application_name("podbeat")
@@ -215,13 +263,7 @@ def run_adw() -> None:
     app = Adw.Application(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
     windows: list = []
 
-    def quit_on_signal(*_args):
-        # let the main loop unwind so the server child is stopped cleanly
-        app.quit()
-        return GLib.SOURCE_REMOVE
-
-    GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGTERM, quit_on_signal)
-    GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGINT, quit_on_signal)
+    connect_quit_signals(app)
 
     def show_about(window):
         about = Adw.AboutWindow(transient_for=window)
@@ -278,33 +320,7 @@ def run_adw() -> None:
             action.connect("activate", callback)
             window.add_action(action)
 
-        keys = Gtk.EventControllerKey()
-
-        def on_key(_controller, keyval, _code, state):
-            ctrl = bool(state & Gdk.ModifierType.CONTROL_MASK)
-            shift = bool(state & Gdk.ModifierType.SHIFT_MASK)
-            if ctrl and keyval in (Gdk.KEY_r, Gdk.KEY_R):
-                view.reload()
-                return True
-            if keyval == Gdk.KEY_F11:
-                window.set_fullscreened(not window.get_fullscreened())
-                return True
-            if ctrl and keyval in (Gdk.KEY_q, Gdk.KEY_Q):
-                application.quit()
-                return True
-            if ctrl and shift and keyval in (Gdk.KEY_I, Gdk.KEY_i):
-                try:
-                    view.get_inspector().show()
-                except Exception:
-                    pass
-                return True
-            if ctrl and shift and keyval in (Gdk.KEY_question, Gdk.KEY_slash):
-                shortcuts_window.present()
-                return True
-            return False
-
-        keys.connect("key-pressed", on_key)
-        window.add_controller(keys)
+        window.add_controller(build_key_controller(window, view, application, shortcuts_window))
         window.present()
         windows.append(window)
 
@@ -317,7 +333,7 @@ def run_gtk4() -> None:
 
     gi.require_version("Gtk", "4.0")
     gi.require_version("WebKit", "6.0")
-    from gi.repository import Gdk, Gio, GLib, Gtk, WebKit
+    from gi.repository import Gio, GLib, Gtk, WebKit
 
     GLib.set_prgname("podbeat")
     GLib.set_application_name("podbeat")
@@ -328,13 +344,7 @@ def run_gtk4() -> None:
     app = Gtk.Application(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
     windows: list = []
 
-    def quit_on_signal(*_args):
-        # let the main loop unwind so the server child is stopped cleanly
-        app.quit()
-        return GLib.SOURCE_REMOVE
-
-    GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGTERM, quit_on_signal)
-    GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGINT, quit_on_signal)
+    connect_quit_signals(app)
 
     def activate(application):
         # clicking the icon again must focus the window, not spawn a second one
@@ -348,29 +358,7 @@ def run_gtk4() -> None:
         view.load_uri(URL)
         window.set_child(view)
 
-        keys = Gtk.EventControllerKey()
-
-        def on_key(_controller, keyval, _code, state):
-            ctrl = bool(state & Gdk.ModifierType.CONTROL_MASK)
-            if ctrl and keyval in (Gdk.KEY_r, Gdk.KEY_R):
-                view.reload()
-                return True
-            if keyval == Gdk.KEY_F11:
-                window.set_fullscreened(not window.get_fullscreened())
-                return True
-            if ctrl and keyval in (Gdk.KEY_q, Gdk.KEY_Q):
-                application.quit()
-                return True
-            if ctrl and (state & Gdk.ModifierType.SHIFT_MASK) and keyval in (Gdk.KEY_I, Gdk.KEY_i):
-                try:
-                    view.get_inspector().show()
-                except Exception:
-                    pass
-                return True
-            return False
-
-        keys.connect("key-pressed", on_key)
-        window.add_controller(keys)
+        window.add_controller(build_key_controller(window, view, application))
         window.present()
         windows.append(window)
 
