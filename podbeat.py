@@ -41,7 +41,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 # --------------------------------------------------------------------------
 # config
@@ -68,6 +68,7 @@ WATCH_INTERVAL = 15          # seconds between background restart checks
 EXEC_TIMEOUT = 40            # seconds for a one-off exec
 FORWARD_START_TIMEOUT = 15   # seconds for kubectl to report the port is open
 LOG_CHUNK_BYTES = 64 * 1024
+MAX_LOG_STREAMS = 50         # containers one workload log view may follow at once
 PROXY_START_TIMEOUT = 10     # seconds for kubectl proxy to open its socket
 PROXY_IDLE_SECONDS = 120     # stop the proxy of a context nobody looks at any more
 METRICS_TIMEOUT = 10         # metrics are optional, so do not wait long for them
@@ -105,6 +106,9 @@ KINDS = {
     "horizontalpodautoscalers": "/apis/autoscaling/v1",
 }
 METRICS_API = "/apis/metrics.k8s.io/v1beta1"
+
+# kinds that own pods through a label selector
+WORKLOADS = {"deployments", "statefulsets", "daemonsets", "jobs"}
 
 # namespaced or cluster-scoped
 CLUSTER_SCOPED = {"nodes"}
@@ -472,8 +476,31 @@ class KubeProxies:
 PROXIES = KubeProxies()
 
 
-def list_objects(kind: str, ctx: str, ns: str) -> list[dict]:
-    return PROXIES.get(ctx, f"{KINDS[kind]}/namespaces/{ns}/{kind}").get("items") or []
+def list_objects(kind: str, ctx: str, ns: str, selector: str = "") -> list[dict]:
+    path = f"{KINDS[kind]}/namespaces/{ns}/{kind}"
+    if selector:
+        path += f"?labelSelector={quote(selector)}"
+    return PROXIES.get(ctx, path).get("items") or []
+
+
+def label_selector(spec: dict) -> str:
+    """A LabelSelector object in the string form the API and kubectl -l take."""
+    parts = [f"{key}={value}" for key, value in (spec.get("matchLabels") or {}).items()]
+    for rule in spec.get("matchExpressions") or []:
+        key, values = rule["key"], ",".join(rule.get("values") or [])
+        parts.append({"In": f"{key} in ({values})", "NotIn": f"{key} notin ({values})",
+                      "Exists": key, "DoesNotExist": f"!{key}"}[rule["operator"]])
+    return ",".join(parts)
+
+
+def workload_selector(kind: str, ctx: str, ns: str, name: str) -> str:
+    if kind not in WORKLOADS:
+        raise KubeError(f"{kind} do not own pods", 400)
+    obj = PROXIES.get(ctx, f"{KINDS[kind]}/namespaces/{ns}/{kind}/{name}")
+    selector = label_selector(obj["spec"].get("selector") or {})
+    if not selector:  # an empty selector would match every pod in the namespace
+        raise KubeError(f"{name} has no pod selector", 502)
+    return selector
 
 
 # tiny TTL cache: kubectl is ~1s, this keeps tab switching snappy
@@ -745,9 +772,9 @@ def uptime_seconds(containers: list[dict]) -> int:
     return age_seconds(max(started))
 
 
-def pod_rows(ctx: str, ns: str) -> list[dict]:
+def pod_rows(ctx: str, ns: str, selector: str = "") -> list[dict]:
     rows = []
-    for pod in list_objects("pods", ctx, ns):
+    for pod in list_objects("pods", ctx, ns, selector):
         meta = pod["metadata"]
         status = pod["status"]
         spec = pod["spec"]
@@ -786,21 +813,54 @@ def pod_rows(ctx: str, ns: str) -> list[dict]:
     return rows
 
 
-def pod_metrics(ctx: str, ns: str) -> dict:
+def pod_metrics(ctx: str, ns: str) -> dict[str, dict[str, tuple[float, float]]]:
+    """pod -> container -> (cpu cores, memory bytes); empty when the cluster has no metrics"""
     try:
         data = PROXIES.get(ctx, f"{METRICS_API}/namespaces/{ns}/pods", timeout=METRICS_TIMEOUT)
     except KubeError:
         return {}
-    out = {}
-    for item in data.get("items", []):
-        cpu = 0.0
-        mem = 0.0
-        for c in item.get("containers") or []:
-            usage = c.get("usage") or {}
-            cpu += parse_quantity(usage.get("cpu"))
-            mem += parse_quantity(usage.get("memory"))
-        out[item["metadata"]["name"]] = (cpu, mem)
-    return out
+    return {
+        item["metadata"]["name"]: {
+            c["name"]: (parse_quantity(c["usage"].get("cpu")), parse_quantity(c["usage"].get("memory")))
+            for c in item.get("containers") or []
+        }
+        for item in data.get("items", [])
+    }
+
+
+def percent(used: float, limit: float) -> int | None:
+    """None when either side is unknown: "0%" would read as a measurement."""
+    return round(used / limit * 100) if used and limit else None
+
+
+def add_usage(row: dict, usage: dict[str, tuple[float, float]]) -> None:
+    """
+    Usage per container and for the pod. The pod's percentage is that of its
+    fullest container: limits are enforced per container, so a sum would hide
+    the one about to be OOM-killed behind an idle neighbour.
+    """
+    for c in row["containers"]:
+        cpu, mem = usage.get(c["name"], (0.0, 0.0))
+        c.update({"cpuText": fmt_cpu(cpu), "memText": fmt_mem(mem),
+                  "cpuPct": percent(cpu, c["cpuLim"]), "memPct": percent(mem, c["memLim"])})
+    cpu = sum(used for used, _ in usage.values())
+    mem = sum(used for _, used in usage.values())
+    row.update({
+        "cpu": cpu, "mem": mem, "cpuText": fmt_cpu(cpu), "memText": fmt_mem(mem),
+        "cpuPct": max((c["cpuPct"] for c in row["containers"] if c["cpuPct"] is not None), default=None),
+        "memPct": max((c["memPct"] for c in row["containers"] if c["memPct"] is not None), default=None),
+    })
+
+
+def pods_with_usage(ctx: str, ns: str, selector: str = "") -> list[dict]:
+    # two independent requests; run them together
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        metrics_future = pool.submit(pod_metrics, ctx, ns)
+        rows = pod_rows(ctx, ns, selector)
+        metrics = metrics_future.result()
+    for row in rows:
+        add_usage(row, metrics.get(row["name"], {}))
+    return rows
 
 
 def node_rows(ctx: str, pods: list[dict]) -> tuple[list[dict], str]:
@@ -927,19 +987,27 @@ def generic_rows(kind: str, ctx: str, ns: str) -> list[dict]:
                 "source": (obj.get("source") or {}).get("component") or "",
             })
         elif kind == "jobs":
+            spec = obj.get("spec") or {}
             status = obj.get("status") or {}
+            done = {c.get("type") for c in status.get("conditions") or [] if c.get("status") == "True"}
+            started, ended = status.get("startTime"), status.get("completionTime")
             row.update({
+                "status": "Failed" if "Failed" in done else "Completed" if "Complete" in done
+                          else "Suspended" if spec.get("suspend") else "Running",
                 "succeeded": status.get("succeeded") or 0,
+                "completions": spec.get("completions") or 1,
                 "failed": status.get("failed") or 0,
-                "active": status.get("active") or 0,
-                "completionTime": status.get("completionTime") or "",
+                "durationSec": age_seconds(started) - (age_seconds(ended) if ended else 0) if started else None,
             })
         elif kind == "cronjobs":
             spec = obj.get("spec") or {}
+            status = obj.get("status") or {}
+            last = status.get("lastScheduleTime")
             row.update({
                 "schedule": spec.get("schedule") or "",
                 "suspend": bool(spec.get("suspend")),
-                "lastSchedule": (obj.get("status") or {}).get("lastScheduleTime") or "",
+                "active": len(status.get("active") or []),
+                "lastScheduleAgoSec": age_seconds(last) if last else None,
             })
         elif kind == "persistentvolumeclaims":
             spec = obj.get("spec") or {}
@@ -965,10 +1033,12 @@ def generic_rows(kind: str, ctx: str, ns: str) -> list[dict]:
             status = obj.get("status") or {}
             row.update({
                 "target": f"{spec.get('scaleTargetRef', {}).get('kind')}/{spec.get('scaleTargetRef', {}).get('name')}",
-                "min": spec.get("minReplicas") or 0,
+                "min": spec.get("minReplicas", 1),
                 "max": spec.get("maxReplicas") or 0,
                 "current": status.get("currentReplicas") or 0,
                 "desired": status.get("desiredReplicas") or 0,
+                "cpuNow": status.get("currentCPUUtilizationPercentage"),
+                "cpuTarget": spec.get("targetCPUUtilizationPercentage"),
             })
         rows.append(row)
     rows.sort(key=lambda r: r["name"])
@@ -1170,6 +1240,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(self.namespaces(ctx))
             if path == "/api/pods":
                 return self._json(self.pods(self.query()))
+            if path == "/api/workload-pods":
+                return self._json(self.workload_pods(self.query()))
             if path == "/api/nodes":
                 q = self.query()
                 ctx = valid_context(q.get("ctx") or current_context())
@@ -1307,14 +1379,7 @@ class Handler(BaseHTTPRequestHandler):
     def pods(self, q: dict):
         ctx = valid_context(q.get("ctx") or current_context())
         ns = valid_namespace(q.get("ns") or "default")
-        # pods + metrics are independent kubectl calls; run them together
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            metrics_future = pool.submit(pod_metrics, ctx, ns)
-            rows = pod_rows(ctx, ns)
-            metrics = metrics_future.result()
-        for row in rows:
-            cpu, mem = metrics.get(row["name"], (0.0, 0.0))
-            row.update({"cpu": cpu, "mem": mem, "cpuText": fmt_cpu(cpu), "memText": fmt_mem(mem)})
+        rows = pods_with_usage(ctx, ns)
         RESTARTS.detect(ctx, ns, rows)
         return {
             "pods": rows,
@@ -1329,6 +1394,10 @@ class Handler(BaseHTTPRequestHandler):
                 "nodes": len({p["node"] for p in rows if p["node"]}),
             },
         }
+
+    def workload_pods(self, q: dict):
+        ctx, kind, name, ns = self._resolve(q)
+        return {"pods": pods_with_usage(ctx, ns, workload_selector(kind, ctx, ns, name))}
 
     def _resolve(self, q: dict) -> tuple[str, str, str, str | None]:
         kind = q.get("kind", "pods")
@@ -1366,14 +1435,20 @@ class Handler(BaseHTTPRequestHandler):
     def stream_logs(self, q: dict):
         ctx = valid_context(q.get("ctx") or current_context())
         ns = valid_namespace(q.get("ns") or "default")
-        pod = valid_name(q.get("pod", ""), "pod")
         raw_container = q.get("container") or ""
         container = valid_container(raw_container) if raw_container else None
+        if q.get("pod"):
+            target = [valid_name(q["pod"], "pod")]
+        else:
+            # every pod of a workload in one stream, each line marked with its pod
+            _, kind, name, _ = self._resolve(q)
+            target = [f"--selector={workload_selector(kind, ctx, ns, name)}", "--all-containers", "--prefix",
+                      "--ignore-errors", f"--max-log-requests={MAX_LOG_STREAMS}"]
         tail = valid_tail(q.get("tail") or "300")
         follow = q.get("follow") == "1"
         previous = q.get("previous") == "1"
         timestamps = q.get("timestamps") == "1"
-        cmd = [KUBECTL, "--context", ctx, "-n", ns, "logs", pod, f"--tail={tail}",
+        cmd = [KUBECTL, "--context", ctx, "-n", ns, "logs", *target, f"--tail={tail}",
                f"--timestamps={'true' if timestamps else 'false'}"]
         if container:
             cmd += ["-c", container]

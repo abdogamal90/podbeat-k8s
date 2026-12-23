@@ -271,6 +271,21 @@ nav#tabs button em {
   margin-left: 4px;
 }
 
+/* the "more" menu sits among the tabs, so it looks like one */
+nav#tabs select {
+  height: auto;
+  border: none;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background-color: transparent;
+  color: var(--ink-dim);
+  font-family: var(--sans);
+}
+nav#tabs select:hover { color: var(--ink); }
+nav#tabs select.active { color: var(--ink); border-bottom-color: var(--pulse); }
+
+.pct { display: inline-block; min-width: 4ch; }
+
 .spacer { flex: 1 1 auto; }
 
 .forwards { display: flex; gap: 6px; align-items: center; }
@@ -572,6 +587,8 @@ pre.code {
 .drawer-body:has(> pre.log) { display: flex; flex-direction: column; overflow: hidden; }
 .drawer-body > pre.log { flex: 1 1 auto; min-height: 0; overflow: auto; }
 pre.log div { min-height: 1.45em; }
+pre.log div.err { color: var(--bad); }
+#log-find { flex: 1 1 auto; }
 
 /* configmap/secret values: the same class names the editor input, so scope */
 details.cm-key {

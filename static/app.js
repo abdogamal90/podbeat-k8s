@@ -47,9 +47,10 @@ const DRAWER_TABS = {
   pods: ['overview', 'logs', 'restarts', 'yaml', 'describe', 'actions'],
   configmaps: ['data', 'yaml', 'describe'],
   secrets: ['data', 'yaml', 'describe'],
-  deployments: ['overview', 'yaml', 'describe', 'actions'],
-  statefulsets: ['overview', 'yaml', 'describe', 'actions'],
-  daemonsets: ['overview', 'yaml', 'describe', 'actions'],
+  deployments: ['overview', 'pods', 'logs', 'yaml', 'describe', 'actions'],
+  statefulsets: ['overview', 'pods', 'logs', 'yaml', 'describe', 'actions'],
+  daemonsets: ['overview', 'pods', 'logs', 'yaml', 'describe', 'actions'],
+  jobs: ['overview', 'pods', 'logs', 'yaml', 'describe'],
 };
 
 /* ---------- utils ---------- */
@@ -360,7 +361,7 @@ function table(columns, rows, opts = {}) {
     html.push(`<tr><td colspan="${columns.length}" class="empty">nothing here</td></tr>`);
   }
   rows.forEach((row, idx) => {
-    html.push(`<tr data-idx="${idx}" class="${idx === state.selIdx ? 'sel' : ''} ${opts.rowClass ? opts.rowClass(row) : ''}">`);
+    html.push(`<tr data-idx="${idx}" class="${opts.sortKey && idx === state.selIdx ? 'sel' : ''} ${opts.rowClass ? opts.rowClass(row) : ''}">`);
     for (const c of columns) {
       html.push(`<td class="${c.cls || ''}${c.num ? ' num' : ''}${c.wrap ? ' wrap' : ''}"${c.title ? ` title="${esc(c.title(row))}"` : ''}>${c.render ? c.render(row) : esc(row[c.key])}</td>`);
     }
@@ -474,6 +475,55 @@ function searchMatch(row, fields) {
 
 /* ---------- render: pods ---------- */
 
+const USAGE_WARN_PCT = 75;  // of the container's limit
+const USAGE_BAD_PCT = 90;
+
+// "850Mi 92%": the percentage is of the limit, for the fullest container in the pod
+function usageCell(text, pct) {
+  if (pct == null) return esc(text);
+  const cls = pct >= USAGE_BAD_PCT ? 's-bad' : pct >= USAGE_WARN_PCT ? 's-warn' : 'r0';
+  return `${esc(text)} <span class="pct ${cls}" title="of the limit, fullest container">${pct}%</span>`;
+}
+
+const POD_COLUMNS = [
+  { key: 'name', label: 'pod', cls: 'name', render: p => esc(p.name) },
+  {
+    key: 'status', label: 'status', render: p =>
+      `<span class="${statusClass(p.status)}">${esc(p.status)}</span>` +
+      (p.status === 'Running' && !p.ready ? ' <span class="tag warn">not ready</span>' : '')
+  },
+  { key: 'readyText', label: 'ready', cls: 'mono' },
+  {
+    key: 'restarts', label: 'restarts', num: true, render: p => {
+      if (!p.restarts) return `<span class="r0">${beatGlyph(false, 'flat')}0</span>`;
+      const fresh = within(p.lastRestartAgoSec, 3600);
+      return `<span class="${restartClass(p.restarts)}">${beatGlyph(fresh, fresh ? '' : (within(p.lastRestartAgoSec, 86400) ? 'warn' : ''))}${p.restarts}</span>`;
+    }
+  },
+  {
+    key: 'lastRestartAgoSec', label: 'last restart', cls: 'mono', render: p => {
+      if (p.lastRestartAgoSec == null) return '<span class="r0">never</span>';
+      return `<span class="${p.lastRestartAgoSec < 3600 ? 's-bad' : 's-warn'}">${fmtAge(p.lastRestartAgoSec)} ago</span>` +
+        (p.lastReason ? ` <span class="tag bad">${esc(p.lastReason)}</span>` : '');
+    }
+  },
+  {
+    // uptime = since the running container started; age = since the pod object was created
+    key: 'upSec', label: 'up', num: true, render: p => {
+      if (!p.upSec) return '<span class="r0">-</span>';
+      const cls = p.upSec < 600 ? 's-bad' : p.upSec < 3600 ? 's-warn' : '';
+      return `<span class="${cls}" title="container uptime · pod age ${fmtAge(p.ageSec)}">${fmtDur(p.upSec)}</span>`;
+    }
+  },
+  { key: 'cpu', label: 'cpu', num: true, render: p => usageCell(p.cpuText, p.cpuPct) },
+  { key: 'mem', label: 'mem', num: true, render: p => usageCell(p.memText, p.memPct) },
+  {
+    key: 'node', label: 'node', cls: 'mono', render: p => esc((p.node || '-').split('.')[0]),
+    title: p => p.node
+  },
+  { key: 'ageSec', label: 'age', num: true, render: p => fmtAge(p.ageSec) },
+];
+
 function renderPods() {
   const f = state.filter;
   let rows = state.pods.filter(p => searchMatch(p, ['name', 'node', 'owner', 'status', 'images', 'ns']));
@@ -484,45 +534,6 @@ function renderPods() {
   const s = currentSort('pods');
   rows = sortRows(rows, s.key, s.dir);
   setRows(rows);
-
-  const cols = [
-    { key: 'name', label: 'pod', cls: 'name', render: p => esc(p.name) },
-    {
-      key: 'status', label: 'status', render: p =>
-        `<span class="${statusClass(p.status)}">${esc(p.status)}</span>` +
-        (p.status === 'Running' && !p.ready ? ' <span class="tag warn">not ready</span>' : '')
-    },
-    { key: 'readyText', label: 'ready', cls: 'mono' },
-    {
-      key: 'restarts', label: 'restarts', num: true, render: p => {
-        if (!p.restarts) return `<span class="r0">${beatGlyph(false, 'flat')}0</span>`;
-        const fresh = within(p.lastRestartAgoSec, 3600);
-        return `<span class="${restartClass(p.restarts)}">${beatGlyph(fresh, fresh ? '' : (within(p.lastRestartAgoSec, 86400) ? 'warn' : ''))}${p.restarts}</span>`;
-      }
-    },
-    {
-      key: 'lastRestartAgoSec', label: 'last restart', cls: 'mono', render: p => {
-        if (p.lastRestartAgoSec == null) return '<span class="r0">never</span>';
-        return `<span class="${p.lastRestartAgoSec < 3600 ? 's-bad' : 's-warn'}">${fmtAge(p.lastRestartAgoSec)} ago</span>` +
-          (p.lastReason ? ` <span class="tag bad">${esc(p.lastReason)}</span>` : '');
-      }
-    },
-    {
-      // uptime = since the running container started; age = since the pod object was created
-      key: 'upSec', label: 'up', num: true, render: p => {
-        if (!p.upSec) return '<span class="r0">-</span>';
-        const cls = p.upSec < 600 ? 's-bad' : p.upSec < 3600 ? 's-warn' : '';
-        return `<span class="${cls}" title="container uptime · pod age ${fmtAge(p.ageSec)}">${fmtDur(p.upSec)}</span>`;
-      }
-    },
-    { key: 'cpu', label: 'cpu', num: true, render: p => esc(p.cpuText) },
-    { key: 'mem', label: 'mem', num: true, render: p => esc(p.memText) },
-    {
-      key: 'node', label: 'node', cls: 'mono', render: p => esc((p.node || '-').split('.')[0]),
-      title: p => p.node
-    },
-    { key: 'ageSec', label: 'age', num: true, render: p => fmtAge(p.ageSec) },
-  ];
 
   const sm = state.summary || {};
   $('#view').innerHTML = `
@@ -535,7 +546,7 @@ function renderPods() {
       <span class="spacer"></span>
       <span class="muted">${state.pods.length} pods · ${sm.nodes || 0} nodes · ${sm.restarts || 0} total restarts</span>
     </div>
-    ${table(cols, rows, { sortKey: 'pods', rowClass: p => p.status === 'Completed' ? 'dim' : '' })}`;
+    ${table(POD_COLUMNS, rows, { sortKey: 'pods', rowClass: p => p.status === 'Completed' ? 'dim' : '' })}`;
 
   bindTable();
   $$('#view .chip').forEach(chip => {
@@ -598,17 +609,76 @@ function renderRestarts(all) {
 
 /* ---------- render: generic (deployments/services/cm/secrets/events) ---------- */
 
+const WORKLOAD_TABLE = {
+  fields: ['name', 'readyText', 'images', 'ageSec'],
+  cols: [
+    { key: 'name', label: 'name', cls: 'name' },
+    { key: 'readyText', label: 'ready', cls: 'mono', render: d => d.desired === 0
+      ? `<span class="muted">0/0 · scaled to zero</span>`
+      : `<span class="${d.healthy ? 's-running' : 's-bad'}">${esc(d.readyText)}</span>` },
+    { key: 'images', label: 'image', cls: 'mono', render: d => esc((d.images || []).join(', ')), title: d => (d.images || []).join('\n') },
+    { key: 'strategy', label: 'strategy', cls: 'mono' },
+    { key: 'ageSec', label: 'age', num: true, render: d => fmtAge(d.ageSec) },
+  ],
+};
+
+const ageColumn = { key: 'ageSec', label: 'age', num: true, render: o => fmtAge(o.ageSec) };
+
 const GENERIC = {
-  deployments: {
-    fields: ['name', 'readyText', 'images', 'ageSec'],
+  deployments: WORKLOAD_TABLE,
+  statefulsets: WORKLOAD_TABLE,
+  daemonsets: WORKLOAD_TABLE,
+  jobs: {
+    fields: ['name', 'status'],
     cols: [
       { key: 'name', label: 'name', cls: 'name' },
-      { key: 'readyText', label: 'ready', cls: 'mono', render: d => d.desired === 0
-        ? `<span class="muted">0/0 · scaled to zero</span>`
-        : `<span class="${d.healthy ? 's-running' : 's-bad'}">${esc(d.readyText)}</span>` },
-      { key: 'images', label: 'image', cls: 'mono', render: d => esc((d.images || []).join(', ')), title: d => (d.images || []).join('\n') },
-      { key: 'strategy', label: 'strategy', cls: 'mono' },
-      { key: 'ageSec', label: 'age', num: true, render: d => fmtAge(d.ageSec) },
+      { key: 'status', label: 'status', render: j => `<span class="${statusClass(j.status)}">${esc(j.status)}</span>` },
+      { key: 'succeeded', label: 'done', cls: 'mono', render: j => `${j.succeeded}/${j.completions}` },
+      { key: 'failed', label: 'failed pods', num: true, render: j => `<span class="${restartClass(j.failed)}">${j.failed}</span>` },
+      { key: 'durationSec', label: 'took', num: true, render: j => fmtDur(j.durationSec) },
+      ageColumn,
+    ],
+  },
+  cronjobs: {
+    fields: ['name', 'schedule'],
+    cols: [
+      { key: 'name', label: 'name', cls: 'name' },
+      { key: 'schedule', label: 'schedule', cls: 'mono' },
+      { key: 'suspend', label: 'state', render: c => c.suspend ? '<span class="tag warn">suspended</span>' : '<span class="muted">on</span>' },
+      { key: 'active', label: 'running', num: true },
+      { key: 'lastScheduleAgoSec', label: 'last run', num: true, render: c => c.lastScheduleAgoSec == null ? 'never' : fmtAge(c.lastScheduleAgoSec) + ' ago' },
+      ageColumn,
+    ],
+  },
+  ingresses: {
+    fields: ['name', 'hosts', 'class', 'loadBalancers'],
+    cols: [
+      { key: 'name', label: 'name', cls: 'name' },
+      { key: 'hosts', label: 'hosts', cls: 'mono', title: i => i.hosts },
+      { key: 'class', label: 'class', cls: 'mono' },
+      { key: 'loadBalancers', label: 'load balancer', cls: 'mono', title: i => i.loadBalancers },
+      ageColumn,
+    ],
+  },
+  persistentvolumeclaims: {
+    fields: ['name', 'status', 'storageClass'],
+    cols: [
+      { key: 'name', label: 'name', cls: 'name' },
+      { key: 'status', label: 'status', render: v => `<span class="${v.status === 'Bound' ? 's-running' : 's-bad'}">${esc(v.status)}</span>` },
+      { key: 'size', label: 'size', cls: 'mono' },
+      { key: 'storageClass', label: 'class', cls: 'mono' },
+      { key: 'accessModes', label: 'access', cls: 'mono' },
+      ageColumn,
+    ],
+  },
+  horizontalpodautoscalers: {
+    fields: ['name', 'target'],
+    cols: [
+      { key: 'name', label: 'name', cls: 'name' },
+      { key: 'target', label: 'scales', cls: 'mono' },
+      { key: 'current', label: 'replicas', cls: 'mono', render: h => `<span class="${h.current >= h.max ? 's-warn' : ''}">${h.current}</span> <span class="muted">of ${h.min}–${h.max}</span>` },
+      { key: 'cpuNow', label: 'cpu now / target', cls: 'mono', render: h => h.cpuTarget == null ? '-' : `${h.cpuNow ?? '?'}% / ${h.cpuTarget}%` },
+      ageColumn,
     ],
   },
   services: {
@@ -696,7 +766,7 @@ async function render() {
   } catch (err) {
     if (view !== viewKey()) return;
     banner(err.message);
-    if (rbacBlocked(err.message) && (state.tab === 'secrets' || state.tab === 'events')) {
+    if (rbacBlocked(err.message)) {
       $('#view').innerHTML = blockedPanel(state.tab, err.message);
     } else if ($('#view .skeleton')) {
       $('#view').innerHTML = `<div class="empty">${esc(err.message)}</div>`;
@@ -730,6 +800,14 @@ async function refresh() {
   loadForwards();
 }
 
+// the menu reads as a tab: it shows the open resource, or "more…" when none of its own is
+function showMoreTab() {
+  const more = $('#more-tabs');
+  const mine = [...more.options].some(o => o.value === state.tab);
+  more.value = mine ? state.tab : '';
+  more.classList.toggle('active', mine);
+}
+
 async function switchTab(tab) {
   if (!await leaveEditor()) return;
   // a leftover detail panel on top of another tab is just clutter
@@ -737,6 +815,7 @@ async function switchTab(tab) {
   state.tab = tab;
   clearSelection();
   $$('#tabs button[data-tab]').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+  showMoreTab();
   if (tab === 'nodes') state.nodes = [];
   if (tab !== 'pods') $('#view').innerHTML = skeletonTable();
   await render();
@@ -863,8 +942,9 @@ function renderDrawerBody() {
   if (state.logAbort && tab !== 'logs') { state.logAbort.abort(); state.logAbort = null; }
 
   if (sel.kind === 'pods' && tab === 'overview') return body.innerHTML = podOverview(sel);
-  if (sel.kind === 'pods' && tab === 'logs') return mountLogs(sel);
+  if (tab === 'logs') return mountLogs(sel);
   if (sel.kind === 'pods' && tab === 'restarts') return mountPodRestarts(sel);
+  if (tab === 'pods') return mountWorkloadPods(sel);
   if (tab === 'data') return mountData(sel);
   if (tab === 'yaml') return mountText(sel, 'yaml');
   if (tab === 'describe') return mountText(sel, 'describe');
@@ -885,6 +965,8 @@ function podOverview(sel) {
       <td class="num"><span class="${restartClass(c.restarts)}">${c.restarts}</span></td>
       <td class="mono">${c.lastReason ? esc(c.lastReason) : '-'}${c.lastExitCode != null ? ' / exit ' + c.lastExitCode : ''}</td>
       <td class="num mono">${c.ranForSec ? fmtDur(c.ranForSec) : '-'}</td>
+      <td class="num">${usageCell(c.cpuText || '-', c.cpuPct)}</td>
+      <td class="num">${usageCell(c.memText || '-', c.memPct)}</td>
       <td class="mono">${esc(c.cpuReq ? Math.round(c.cpuReq * 1000) + 'm' : '-')} / ${esc(c.cpuLim ? Math.round(c.cpuLim * 1000) + 'm' : '-')}</td>
       <td class="mono">${esc(c.memReq ? Math.round(c.memReq / 1048576) + 'Mi' : '-')} / ${esc(c.memLim ? Math.round(c.memLim / 1048576) + 'Mi' : '-')}</td>
     </tr>`).join('');
@@ -899,7 +981,7 @@ function podOverview(sel) {
     ['age', fmtAge(row.ageSec)],
     ['restarts', `<span class="${restartClass(row.restarts)}">${row.restarts}</span>` +
       (row.lastRestartAgoSec != null ? ` <span class="muted">last ${fmtAge(row.lastRestartAgoSec)} ago · ${esc(row.lastReason || '')}</span>` : '')],
-    ['cpu / mem', `${esc(row.cpuText)} / ${esc(row.memText)}`],
+    ['cpu / mem', `${usageCell(row.cpuText, row.cpuPct)} / ${usageCell(row.memText, row.memPct)}`],
     ['pod ip', esc(row.podIP || '-')],
   ].map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v}</dd>`).join('');
 
@@ -907,7 +989,7 @@ function podOverview(sel) {
     <dl class="kv">${d}</dl>
     <h4 class="section">containers</h4>
     <table>
-      <thead><tr><th>container</th><th>state</th><th>detail</th><th class="num">restarts</th><th>last exit</th><th class="num">ran for</th><th>cpu req/lim</th><th>mem req/lim</th></tr></thead>
+      <thead><tr><th>container</th><th>state</th><th>detail</th><th class="num">restarts</th><th>last exit</th><th class="num">ran for</th><th class="num">cpu</th><th class="num">mem</th><th>cpu req/lim</th><th>mem req/lim</th></tr></thead>
       <tbody>${containers}</tbody>
     </table>
     <div class="toolbar below">
@@ -933,7 +1015,7 @@ async function mountObjectOverview(sel) {
       ['image', esc((((spec.template || {}).spec || {}).containers || []).map(c => c.image).join(', ') || '-')],
       ['selector', esc(Object.entries(spec.selector?.matchLabels || {}).map(([k, v]) => k + '=' + v).join(', ') || '-')],
       ['labels', esc(Object.entries(obj.metadata?.labels || {}).map(([k, v]) => k + '=' + v).join(', ') || '-')],
-    ];
+    ].filter(([, value]) => value !== '-');
     const conditions = (status.conditions || []).map(c =>
       `<tr><td class="mono">${esc(c.type)}</td><td><span class="${c.status === 'True' ? 's-running' : 's-warn'}">${esc(c.status)}</span></td><td class="mono wrap">${esc(c.reason || '')} ${esc(c.message || '')}</td></tr>`
     ).join('');
@@ -943,6 +1025,32 @@ async function mountObjectOverview(sel) {
       <table><thead><tr><th>type</th><th>status</th><th>message</th></tr></thead><tbody>${conditions}</tbody></table>` : ''}`;
   } catch (err) {
     if (drawerMoved(sel, 'overview')) return;
+    body.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+  }
+}
+
+/* ---------- drawer: the pods of a workload ---------- */
+
+const WORKLOAD_POD_COLUMNS = POD_COLUMNS.filter(c =>
+  ['name', 'status', 'readyText', 'restarts', 'upSec', 'cpu', 'mem'].includes(c.key));
+
+function mountWorkloadPods(sel) {
+  $('#d-body').innerHTML = '<div class="empty">loading…</div>';
+  return loadWorkloadPods(sel);
+}
+
+// also called by the poll, so a rollout can be watched here
+async function loadWorkloadPods(sel) {
+  const body = $('#d-body');
+  try {
+    const { pods } = await api(`/api/workload-pods?${objectQuery(sel)}`);
+    if (drawerMoved(sel, 'pods')) return;
+    body.innerHTML = table(WORKLOAD_POD_COLUMNS, pods);
+    $$('#d-body tr[data-idx]').forEach(tr => {
+      tr.onclick = () => { if (!selectingText()) openPod(pods[Number(tr.dataset.idx)]); };
+    });
+  } catch (err) {
+    if (drawerMoved(sel, 'pods')) return;
     body.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
   }
 }
@@ -1180,6 +1288,7 @@ async function mountPodRestarts(sel) {
 
 const LOG_MAX_LINES = 10000;   // nobody scrolls back further, and the DOM stays small
 const LOG_FLUSH_MS = 100;      // draw a chatty pod ten times a second, not once per line
+const LOG_ERROR_RE = /\b(error|exception|fatal|panic|critical|traceback)\b/i;
 
 // Appends lines to a <pre> in batches and drops the oldest ones past the limit.
 class LogView {
@@ -1188,6 +1297,24 @@ class LogView {
     this.partial = '';   // text after the last newline, until the rest arrives
     this.pending = [];
     this.timer = null;
+    this.query = '';
+    this.errorsOnly = false;
+  }
+
+  filter(query, errorsOnly) {
+    this.query = query.toLowerCase();
+    this.errorsOnly = errorsOnly;
+    for (const el of this.out.children) el.hidden = !this.matches(el);
+    this.out.scrollTop = this.out.scrollHeight;
+  }
+
+  matches(el) {
+    return (!this.errorsOnly || el.className === 'err')
+      && (!this.query || el.textContent.toLowerCase().includes(this.query));
+  }
+
+  text() {
+    return Array.from(this.out.children, el => el.textContent + '\n').join('');
   }
 
   write(text) {
@@ -1212,6 +1339,8 @@ class LogView {
     for (const line of this.pending.splice(0).slice(-LOG_MAX_LINES)) {
       const el = document.createElement('div');
       el.textContent = line;
+      if (LOG_ERROR_RE.test(line)) el.className = 'err';
+      el.hidden = !this.matches(el);
       batch.append(el);
     }
     out.append(batch);
@@ -1220,7 +1349,9 @@ class LogView {
   }
 }
 
+// one pod's container, or every pod of a workload in one stream
 function mountLogs(sel) {
+  const isPod = sel.kind === 'pods';
   const body = $('#d-body');
   const row = sel.row || {};
   const containers = [...(row.containers || []), ...(row.initContainers || [])].map(c => c.name);
@@ -1228,9 +1359,9 @@ function mountLogs(sel) {
   state.logPrevious = false;
   body.innerHTML = `
     <div class="toolbar">
-      <select id="log-container">${containers.map(c => `<option>${esc(c)}</option>`).join('')}</select>
+      ${isPod ? `<select id="log-container">${containers.map(c => `<option>${esc(c)}</option>`).join('')}</select>` : ''}
       <label><input type="checkbox" id="log-follow" checked> follow</label>
-      <label><input type="checkbox" id="log-prev" ${previous ? 'checked' : ''}> previous</label>
+      ${isPod ? `<label><input type="checkbox" id="log-prev" ${previous ? 'checked' : ''}> previous</label>` : ''}
       <label><input type="checkbox" id="log-ts"> timestamps</label>
       <select id="log-tail">
         <option>200</option><option selected>500</option><option>2000</option><option>10000</option>
@@ -1239,8 +1370,15 @@ function mountLogs(sel) {
       <span class="spacer"></span>
       <span class="muted" id="log-status"></span>
     </div>
+    <div class="toolbar">
+      <input id="log-find" type="search" placeholder="find in these lines…" autocomplete="off" spellcheck="false">
+      <label><input type="checkbox" id="log-errors"> errors only</label>
+      <button class="btn" id="log-download" title="save the loaded lines to a file">download</button>
+    </div>
     <pre class="log" id="log-out"></pre>`;
 
+  let log;
+  const applyFilter = () => log.filter($('#log-find').value.trim(), $('#log-errors').checked);
   const start = () => {
     if (state.logAbort) state.logAbort.abort();
     const controller = new AbortController();
@@ -1248,15 +1386,17 @@ function mountLogs(sel) {
     const out = $('#log-out');
     const status = $('#log-status');
     out.textContent = '';
-    const log = new LogView(out);
+    log = new LogView(out);
+    applyFilter();
+    const view = log;  // a restarted stream must not write into its successor's view
     status.textContent = 'connecting…';
-    const follow = $('#log-follow').checked && !$('#log-prev').checked;  // a dead container has no new lines
+    const follow = $('#log-follow').checked && !$('#log-prev')?.checked;  // a dead container has no new lines
     const params = new URLSearchParams({
-      ctx: state.ctx, ns: sel.ns, pod: sel.name,
-      container: $('#log-container').value || '',
+      ctx: state.ctx, ns: sel.ns,
+      ...(isPod ? { pod: sel.name, container: $('#log-container').value } : { kind: sel.kind, name: sel.name }),
       tail: $('#log-tail').value,
       follow: follow ? '1' : '0',
-      previous: $('#log-prev').checked ? '1' : '0',
+      previous: $('#log-prev')?.checked ? '1' : '0',
       timestamps: $('#log-ts').checked ? '1' : '0',
     });
     authFetch('/api/logs?' + params, { signal: controller.signal }).then(async res => {
@@ -1267,17 +1407,33 @@ function mountLogs(sel) {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
-        log.write(dec.decode(value, { stream: true }));
+        view.write(dec.decode(value, { stream: true }));
       }
-      log.end();
+      view.end();
       status.textContent = follow ? 'stream ended' : 'loaded';
     }).catch(err => {
-      if (err.name !== 'AbortError') { log.write('\n' + err.message); log.end(); status.textContent = 'error'; }
+      if (err.name !== 'AbortError') { view.write('\n' + err.message); view.end(); status.textContent = 'error'; }
     });
   };
   $('#log-reload').onclick = start;
-  for (const id of ['#log-container', '#log-follow', '#log-prev', '#log-ts', '#log-tail']) $(id).onchange = start;
+  $$('#log-container, #log-follow, #log-prev, #log-ts, #log-tail').forEach(el => { el.onchange = start; });
+  $('#log-find').oninput = applyFilter;
+  $('#log-find').onkeydown = (e) => {
+    // the first esc clears the search, the next one closes the panel
+    if (e.key === 'Escape' && e.target.value) { e.stopPropagation(); e.target.value = ''; applyFilter(); }
+  };
+  $('#log-errors').onchange = applyFilter;
+  $('#log-download').onclick = () => downloadText(`${sel.name}.log`, log.text());
   start();
+}
+
+function downloadText(filename, text) {
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 10000);  // the download reads it after click() returns
+  toast(`<div class="t-pod">saving ${esc(filename)}</div><div class="t-meta">to your downloads folder</div>`, { info: true });
 }
 
 /* ---------- drawer: actions ---------- */
@@ -1317,11 +1473,12 @@ function mountActions(sel) {
       <button class="btn warn" ${ro} data-act="rollout-restart" data-kind="${kindArg}">rollout restart</button>
       <span class="muted">rolling restart, zero-downtime</span>
     </div>
+    ${sel.kind === 'daemonsets' ? '' : `
     <h4 class="section">scale</h4>
     <div class="toolbar">
       <input id="scale-replicas" type="text" size="4" value="${sel.row?.desired ?? ''}" ${ro}>
       <button class="btn" ${ro} data-act="scale" data-kind="${kindArg}">apply</button>
-    </div>`;
+    </div>`}`;
 }
 
 async function runAction(action, payload, doneMessage) {
@@ -1418,6 +1575,12 @@ $('#tabs').addEventListener('click', (e) => {
   const b = e.target.closest('button[data-tab]');
   if (b) switchTab(b.dataset.tab);
 });
+$('#more-tabs').onchange = async (e) => {
+  const tab = e.target.value;
+  e.target.blur();  // keep j/k and the other keys on the table, not on the menu
+  if (tab) await switchTab(tab);
+  showMoreTab();  // the switch may have been refused to protect unsaved edits
+};
 $('#fwdbar').addEventListener('click', async (e) => {
   const b = e.target.closest('[data-fwd]');
   if (!b) return;
@@ -1462,7 +1625,7 @@ document.addEventListener('keydown', (e) => {
     if (!['BUTTON', 'SUMMARY'].includes(document.activeElement?.tagName)) openRow(state.rows[state.selIdx]);
     return;
   }
-  if (e.key === 'g' || e.key === 'l') { if (state.selected?.kind === 'pods') switchDrawerTab('logs'); return; }
+  if (e.key === 'g' || e.key === 'l') { if (DRAWER_TABS[state.selected?.kind]?.includes('logs')) switchDrawerTab('logs'); return; }
   if (e.key === 'c') { toggleDrawerCollapsed(); return; }
   if (e.key === 'y') { switchDrawerTab('yaml'); return; }
   if (e.key === 'd') { switchDrawerTab('describe'); return; }
@@ -1491,8 +1654,11 @@ async function poll() {
   if (document.hidden) return;
 
   if (state.tab === 'pods' || state.tab === 'restarts') await loadPods();
-  const everyTicks = { pods: 1, nodes: 2, events: 3, restarts: 1 }[state.tab];
+  const everyTicks = {
+    pods: 1, restarts: 1, nodes: 2, deployments: 2, statefulsets: 2, daemonsets: 2, jobs: 2, events: 3,
+  }[state.tab];
   if (everyTicks && state.tick % everyTicks === 0 && !selectingText()) await render();
+  if (state.drawerTab === 'pods' && !selectingText()) await loadWorkloadPods(state.selected);
   if (state.tick % 2 === 0) loadForwards();
   $('#clock').textContent = new Date().toLocaleTimeString();
 }

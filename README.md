@@ -34,18 +34,21 @@ You get an app-grid entry, an icon, and a `podbeat` command. The window is GTK4 
 
 | tab | shows |
 |---|---|
-| **pods** | status, ready, restarts, **last restart + reason**, **up** (container uptime), cpu/mem, node, age — sorted by uptime, newest first; filters: problems / restarted <24h / crashloop+oom / not ready |
+| **pods** | status, ready, restarts, **last restart + reason**, **up** (container uptime), cpu/mem with **% of the limit** (fullest container; amber from 75%, red from 90%), node, age — sorted by uptime, newest first; filters: problems / restarted <24h / crashloop+oom / not ready |
 | **nodes** | instance type, node group, spot vs on-demand, zone, pod count, restarts, cpu/mem (derived from node metrics when RBAC blocks node objects) |
 | **deploys** | ready/desired, image, strategy, rollout restart, scale |
 | **services** | type, cluster IP, ports, selector, LB |
 | **configmaps** | every key, full value, copy, **edit** (add/change/remove keys) |
 | **secrets** | types + keys, values blurred until revealed — *if your RBAC allows reading them* |
 | **events** | cluster events — *if your RBAC allows them* |
+| **more…** | statefulsets, daemonsets, jobs, cronjobs, ingresses, volume claims, autoscalers |
 | **restarts** | podbeat's own restart timeline: when, container, reason, exit code, how long it ran, running total |
 
-Per pod: containers with requests/limits, **live logs (follow, previous crashed container, timestamps)**, restart history, YAML, describe. Per deployment: rollout restart and scale. Plus port-forward and exec.
+Per pod: containers with requests/limits, **live logs (follow, previous crashed container, timestamps)**, restart history, YAML, describe. Per deployment, statefulset, daemonset and job: **its pods** (live, so you can watch a rollout) and **the logs of all of them in one stream**. Rollout restart and scale where they apply. Plus port-forward and exec.
 
 `up` vs `age`: **up** is how long since any container in the pod last (re)started; **age** is how long the pod object has existed. A pod that restarted 5 minutes ago out of a 3-day-old pod shows `up 5m` / `age 3d`.
+
+In any log view: find text, show errors only (error lines are red), and download what is loaded. A workload's stream follows the pods that exist when you open it; hit reload after a rollout.
 
 ## Editing configmaps
 

@@ -8,6 +8,7 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler
+from urllib.parse import parse_qs, urlparse
 
 DAY = 86400
 HANG = 600
@@ -59,8 +60,23 @@ SECRET = {"metadata": {"name": "token", "creationTimestamp": ago(DAY)}, "type": 
           "data": {"key": "c2VjcmV0"}}
 
 
+WEB = {"metadata": {"name": "web", "creationTimestamp": ago(DAY)}, "status": {"readyReplicas": 1},
+       "spec": {"replicas": 1, "selector": {"matchLabels": {"app": "steady"}}}}
+JOB = {"metadata": {"name": "import", "creationTimestamp": ago(DAY)}, "spec": {"completions": 1},
+       "status": {"failed": 2, "startTime": ago(500), "conditions": [{"type": "Failed", "status": "True"}]}}
+CRONJOB = {"metadata": {"name": "nightly", "creationTimestamp": ago(DAY)}, "spec": {"schedule": "0 2 * * *"},
+           "status": {"lastScheduleTime": ago(3600)}}
+HPA = {"metadata": {"name": "web", "creationTimestamp": ago(DAY)},
+       "spec": {"scaleTargetRef": {"kind": "Deployment", "name": "web"}, "maxReplicas": 5,
+                "targetCPUUtilizationPercentage": 70},
+       "status": {"currentReplicas": 5, "desiredReplicas": 5, "currentCPUUtilizationPercentage": 93}}
+POD_METRICS = [{"metadata": {"name": "with-sidecar"}, "containers": [
+    {"name": "sidecar", "usage": {"cpu": "5m", "memory": "10Mi"}},
+    {"name": "app", "usage": {"cpu": "50m", "memory": "190Mi"}}]}]
+
 LISTS = {"namespaces": [{"metadata": {"name": "default"}}, {"metadata": {"name": "other"}}],
-         "pods": PODS, "configmaps": [CONFIGMAP], "secrets": [SECRET]}
+         "pods": PODS, "configmaps": [CONFIGMAP], "secrets": [SECRET],
+         "deployments": [WEB], "jobs": [JOB], "cronjobs": [CRONJOB], "horizontalpodautoscalers": [HPA]}
 
 
 class Api(BaseHTTPRequestHandler):
@@ -73,13 +89,19 @@ class Api(BaseHTTPRequestHandler):
         return "unix"
 
     def do_GET(self):
-        kind = self.path.split("?")[0].rsplit("/", 1)[-1]
+        url = urlparse(self.path)
+        kind = url.path.rsplit("/", 1)[-1]
         if os.path.exists(os.environ.get("FAKE_EXPIRED", "")):
             return self.send(500, b"getting credentials: exec: executable aws failed with exit code 255")
         if kind == "events":
             return self.send(403, json.dumps({"kind": "Status", "message": "events is forbidden"}).encode())
         if "metrics.k8s.io" in self.path:
-            return self.send(200, json.dumps({"items": NODE_METRICS if kind == "nodes" else []}).encode())
+            return self.send(200, json.dumps({"items": NODE_METRICS if kind == "nodes" else POD_METRICS}).encode())
+        if self.path.endswith("/deployments/web"):
+            return self.send(200, json.dumps(WEB).encode())
+        selector = parse_qs(url.query).get("labelSelector")
+        if selector:
+            return self.send(200, json.dumps({"items": [p for p in PODS if f"app={p['metadata']['name']}" in selector]}).encode())
         self.send(200, json.dumps({"items": LISTS.get(kind, [])}).encode())
 
     def send(self, status, body):
@@ -104,7 +126,10 @@ def main(args):
     elif "config" in args:
         reply({"current-context": "qa", "contexts": [{"name": "qa", "context": {}}, {"name": "prod", "context": {}}]})
     elif "logs" in args:
-        print("hello", flush=True)
+        if "--selector=app=steady" in args:
+            print("[pod/steady/app] all good\n[pod/steady/app] ERROR it broke", flush=True)
+        else:
+            print("hello", flush=True)
         if "--follow" in args:
             time.sleep(HANG)
     elif "port-forward" in args:
@@ -121,6 +146,8 @@ def main(args):
         fail('Error from server (Forbidden): pods is forbidden: User "dev" cannot do that')
     elif "proxy" in args:
         serve(next(a.split("=", 1)[1] for a in args if a.startswith("--unix-socket=")))
+    elif "deployments" in args:
+        reply(WEB)
     elif "configmaps" in args:
         reply(CONFIGMAP)
     elif "secrets" in args:

@@ -135,6 +135,27 @@ class ServerTest(unittest.TestCase):
         self.assertLess(pods["with-sidecar"]["upSec"], 400)
         self.assertIsNone(pods["steady"]["lastRestartAgoSec"])
 
+    def test_usage_is_the_fullest_container_against_its_limit(self):
+        pods = self.pods()
+        self.assertEqual((pods["with-sidecar"]["cpuPct"], pods["with-sidecar"]["memPct"]), (10, 95))
+        self.assertIsNone(pods["steady"]["memPct"], "no metrics is not 0%")
+        self.assertIsNone(podbeat.percent(100.0, 0.0))
+
+    def test_workload_pods_and_logs_follow_its_selector(self):
+        pods = self.call("GET", "/api/workload-pods?kind=deployments&name=web")[1]["pods"]
+        self.assertEqual([p["name"] for p in pods], ["steady"])
+        conn, res = self.request("GET", "/api/logs?kind=deployments&name=web")
+        self.assertIn(b"ERROR it broke", res.read())
+        conn.close()
+        self.assertEqual(self.call("GET", "/api/workload-pods?kind=services&name=web")[0], 400)
+
+    def test_batch_and_autoscaler_rows(self):
+        def row(kind):
+            return self.call("GET", f"/api/resources?kind={kind}")[1]["rows"][0]
+        self.assertEqual((row("jobs")["status"], row("jobs")["failed"]), ("Failed", 2))
+        self.assertAlmostEqual(row("cronjobs")["lastScheduleAgoSec"], 3600, delta=30)
+        self.assertEqual((row("horizontalpodautoscalers")["min"], row("horizontalpodautoscalers")["cpuNow"]), (1, 93))
+
     def test_restarts_are_kept_per_context(self):
         self.pods()
         self.call("GET", "/api/pods?ns=default&ctx=prod")
@@ -163,6 +184,16 @@ class ServerTest(unittest.TestCase):
 
     def test_a_bad_token_is_a_401(self):
         self.assertEqual(self.call("GET", "/api/contexts", token="stale")[0], 401)
+
+
+class SelectorTest(unittest.TestCase):
+    def test_every_operator(self):
+        self.assertEqual(podbeat.label_selector({
+            "matchLabels": {"app": "web"},
+            "matchExpressions": [{"key": "tier", "operator": "In", "values": ["a", "b"]},
+                                 {"key": "env", "operator": "NotIn", "values": ["qa"]},
+                                 {"key": "x", "operator": "Exists"}, {"key": "y", "operator": "DoesNotExist"}],
+        }), "app=web,tier in (a,b),env notin (qa),x,!y")
 
 
 class TrackerTest(unittest.TestCase):
